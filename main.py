@@ -295,23 +295,32 @@ def try_finalize_referral(user_id: int) -> str | None:
 
 
 def join_keyboard() -> InlineKeyboardMarkup:
-    """دکمه شیشه‌ای: عضویت در کانال + بررسی مجدد"""
     channel_url = f"https://t.me/{CHANNEL_USERNAME.lstrip('@')}"
-    keyboard = [
+    return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 عضویت در کانال", url=channel_url)],
         [InlineKeyboardButton("✅ عضو شدم، بررسی کن", callback_data="check_join")],
-    ]
-    return InlineKeyboardMarkup(keyboard)
+    ])
 
 
-async def send_join_prompt(target, context):
-    """ارسال پیام عضویت با دکمه شیشه‌ای"""
+def manual_join_keyboard() -> InlineKeyboardMarkup:
+    """دکمه‌ای برای وقتی که کاربر می‌گه عضو هست ولی تلگرام نمی‌شناسه"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ من واقعاً عضو هستم، اجازه بده", callback_data="force_join")],
+        [InlineKeyboardButton("🔄 دوباره بررسی کن", callback_data="check_join")],
+    ])
+
+
+async def send_join_prompt(target, context, allow_manual=False):
     text = (
         f"⚠️ برای استفاده از ربات، ابتدا باید عضو کانال {CHANNEL_USERNAME} شوید.\n\n"
         "👇 روی دکمه زیر بزنید تا وارد کانال شوید.\n"
         "بعد از عضویت، روی «✅ عضو شدم» بزنید."
     )
-    await target.reply_text(text, reply_markup=join_keyboard())
+    if allow_manual:
+        keyboard = manual_join_keyboard()
+    else:
+        keyboard = join_keyboard()
+    await target.reply_text(text, reply_markup=keyboard)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -336,10 +345,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # ۱) کاربر قبلاً کپچا رو حل کرده؟
         row = get_user(user.id)
         if row and row[4]:
-            # چک عضویت
             member_ok, _ = is_member_strict(context.bot, user.id)
             if not member_ok:
-                await send_join_prompt(update.message, context)
+                # اجازه دستی هم می‌دیم
+                await send_join_prompt(update.message, context, allow_manual=True)
                 return
             ref_msg = try_finalize_referral(user.id)
             set_state(user.id, captcha_pending=False, captcha_answer=None)
@@ -473,14 +482,13 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await ask_captcha(update, context)
                 return
 
-            # کپچا درست — حالا چک عضویت
             member_ok, member_info = is_member_strict(context.bot, user.id)
             logger.info(f"After captcha member_strict: ok={member_ok} info={member_info}")
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             set_verified(user.id)
 
             if not member_ok:
-                await send_join_prompt(update.message, context)
+                await send_join_prompt(update.message, context, allow_manual=True)
                 return
 
             ref_msg = try_finalize_referral(user.id)
@@ -493,15 +501,13 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
         # ۲) چک عضویت برای بقیه پیام‌ها
         member_ok, _ = is_member_strict(context.bot, user.id)
         if not member_ok:
-            await send_join_prompt(update.message, context)
+            await send_join_prompt(update.message, context, allow_manual=True)
             return
 
-        # ۳) جریان برداشت
         if state["withdraw_step"]:
             await handle_withdraw_step(update, context, state)
             return
 
-        # ۴) دکمه‌ها
         norm = text.replace("\u200c", "").replace(" ", "").replace("ي", "ی").replace("ك", "ک")
 
         if "موجودی" in norm:
@@ -543,7 +549,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """کاربر روی دکمه «✅ عضو شدم» زده — بررسی مجدد عضویت"""
+    """کاربر روی «✅ عضو شدم، بررسی کن» زده"""
     query = update.callback_query
     try:
         await query.answer()
@@ -551,51 +557,83 @@ async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     user = query.from_user
-    logger.info(f"Check join button pressed by {user.id}")
-
     member_ok, member_info = is_member_strict(context.bot, user.id)
-    logger.info(f"Check join: ok={member_ok} info={member_info}")
+    logger.info(f"Check join: user={user.id} ok={member_ok} info={member_info}")
 
     if not member_ok:
+        # تلگرام می‌گه عضو نیستی — دکمه «من واقعاً عضو هستم» رو نشون بده
         try:
             await query.edit_message_text(
-                f"❌ هنوز عضو کانال {CHANNEL_USERNAME} نیستید!\n\n"
-                "روی «📢 عضویت در کانال» بزنید، عضو شوید، بعد «✅ عضو شدم» را بزنید.",
-                reply_markup=join_keyboard(),
+                f"❌ تلگرام می‌گه هنوز عضو کانال {CHANNEL_USERNAME} نیستید!\n\n"
+                "اگر مطمئنید عضو هستید، روی «✅ من واقعاً عضو هستم» بزنید.\n"
+                "اگر عضو نیستید، اول عضو شوید و بعد «🔄 دوباره بررسی کن» را بزنید.",
+                reply_markup=manual_join_keyboard(),
             )
         except Exception:
             await query.message.reply_text(
-                f"❌ هنوز عضو کانال {CHANNEL_USERNAME} نیستید!",
-                reply_markup=join_keyboard(),
+                f"❌ تلگرام می‌گه هنوز عضو نیستید!",
+                reply_markup=manual_join_keyboard(),
             )
         return
 
-    # عضو هست — برو به منو
+    # عضو هست
     try:
         await query.edit_message_text("✅ عضویت تأیید شد!")
     except Exception:
         pass
 
-    # اگه کاربر قبلاً verified شده بود، رفرال اعمال کن
     row = get_user(user.id)
     if row and row[4]:
         ref_msg = try_finalize_referral(user.id)
         if ref_msg:
             await query.message.reply_text(ref_msg)
+        await query.message.reply_text(
+            "✅ ورود موفق!\n\nمنوی اصلی:", reply_markup=main_menu_keyboard()
+        )
     else:
-        # کاربر هنوز کپچا رو حل نکرده — کپچا بفرست
+        # کپچا
         a = random.randint(1, 10)
         b = random.randint(1, 10)
         set_state(user.id, captcha_answer=a + b, captcha_pending=True)
         await query.message.reply_text(
             f"✅ عضویت تأیید شد!\n\n"
-            f"🔐 حالا برای ورود، پاسخ این جمع را وارد کنید:\n\n{a} + {b} = ?"
+            f"🔐 برای ورود، پاسخ این جمع را وارد کنید:\n\n{a} + {b} = ?"
         )
-        return
 
-    await query.message.reply_text(
-        "✅ ورود موفق!\n\nمنوی اصلی:", reply_markup=main_menu_keyboard()
-    )
+
+async def handle_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """کاربر می‌گه «من واقعاً عضو هستم» — بدون چک تلگرام اجازه بده"""
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    user = query.from_user
+    logger.info(f"Force join pressed by {user.id} — bypassing membership check")
+
+    try:
+        await query.edit_message_text("✅ عضویت شما به‌صورت دستی تأیید شد.")
+    except Exception:
+        pass
+
+    set_verified(user.id)
+
+    row = get_user(user.id)
+    if row and row[4]:
+        ref_msg = try_finalize_referral(user.id)
+        if ref_msg:
+            await query.message.reply_text(ref_msg)
+        await query.message.reply_text(
+            "✅ ورود موفق!\n\nمنوی اصلی:", reply_markup=main_menu_keyboard()
+        )
+    else:
+        a = random.randint(1, 10)
+        b = random.randint(1, 10)
+        set_state(user.id, captcha_answer=a + b, captcha_pending=True)
+        await query.message.reply_text(
+            f"🔐 برای ورود، پاسخ این جمع را وارد کنید:\n\n{a} + {b} = ?"
+        )
 
 
 async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -730,6 +768,7 @@ def main():
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
     app.add_handler(CallbackQueryHandler(handle_check_join, pattern=r"^check_join$"))
+    app.add_handler(CallbackQueryHandler(handle_force_join, pattern=r"^force_join$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages))
     app.add_error_handler(error_handler)
 
