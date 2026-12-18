@@ -1,254 +1,382 @@
-
 import os
-import asyncio
 import random
-from decimal import Decimal, InvalidOperation
-
 import asyncpg
-from telegram import Update, ReplyKeyboardMarkup
+
+from decimal import Decimal, InvalidOperation
+from telegram import (
+    Update,
+    ReplyKeyboardMarkup
+)
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
     ContextTypes,
-    filters,
+    filters
 )
 
-TOKEN = os.environ["BOT_TOKEN"]
-DATABASE_URL = os.environ["DATABASE_URL"]
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+DATABASE_URL = os.getenv("DATABASE_URL")
+
 CHANNEL = "@gbp_ton"
-ADMIN_CHANNEL = os.environ.get("ADMIN_CHANNEL", "@gbp_ton")
+ADMIN_CHANNEL = "@gbp_ton"
 
 db = None
 
 MENU = ReplyKeyboardMarkup(
     [
         ["برداشت تون", "رفرالگیری"],
-        ["موجودی"],
+        ["موجودی"]
     ],
-    resize_keyboard=True,
+    resize_keyboard=True
 )
 
 
 async def connect_db():
     global db
-    db = await asyncpg.connect(DATABASE_URL)
-
-
-async def is_member(context, user_id):
-    try:
-        member = await context.bot.get_chat_member(CHANNEL, user_id)
-        return member.status in ("member", "administrator", "creator")
-    except Exception:
-        return False
-
-
-async def ask_captcha(update, context):
-    a = random.randint(2, 9)
-    b = random.randint(1, 9)
-    context.user_data["captcha"] = a + b
-    context.user_data["verified"] = False
-
-    await update.message.reply_text(
-        f"برای ورود به ربات پاسخ بده:\n{a} + {b} = ؟"
-    )
+    db = await asyncpg.create_pool(DATABASE_URL)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+
+    args = context.args
     referrer = None
 
-    if context.args:
+    if args:
         try:
-            candidate = int(context.args[0])
-            if candidate != user.id:
-                referrer = candidate
+            referrer = int(args[0])
+            if referrer == user.id:
+                referrer = None
         except ValueError:
-            pass
+            referrer = None
 
-    await db.execute(
-        """
-        INSERT INTO users(user_id, username, referrer)
-        VALUES($1, $2, $3)
-        ON CONFLICT(user_id) DO UPDATE
-        SET username = EXCLUDED.username
-        """,
-        user.id,
-        user.username,
-        referrer,
+    async with db.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO users (user_id, username, referrer)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (user_id) DO NOTHING
+            """,
+            user.id,
+            user.username,
+            referrer
+        )
+
+    a = random.randint(1, 10)
+    b = random.randint(1, 10)
+
+    context.user_data["captcha"] = a + b
+    context.user_data["step"] = "captcha"
+
+    await update.message.reply_text(
+        f"برای ورود به ربات جواب این سؤال را بفرست:\n\n"
+        f"{a} + {b} = ?"
     )
 
-    await ask_captcha(update, context)
 
-
-async def verify_user(update, context, user_id):
-    if not await is_member(context, user_id):
-        await update.message.reply_text(
-            f"برای استفاده از ربات ابتدا عضو کانال {CHANNEL} شو، "
-            "سپس دوباره /start را بزن."
+async def check_membership(user_id):
+    try:
+        member = await app_bot.get_chat_member(
+            CHANNEL,
+            user_id
         )
+
+        return member.status in [
+            "member",
+            "administrator",
+            "creator"
+        ]
+
+    except Exception:
         return False
 
-    row = await db.fetchrow(
-        """
-        UPDATE users
-        SET verified = TRUE
-        WHERE user_id = $1 AND verified = FALSE
-        RETURNING referrer
-        """,
-        user_id,
-    )
 
-    if row and row["referrer"]:
-        await db.execute(
-            """
-            UPDATE users
-            SET referral_count = referral_count + 1
-            WHERE user_id = $1
-            """,
-            row["referrer"],
-        )
-
-    context.user_data["verified"] = True
+async def show_menu(update):
     await update.message.reply_text(
-        "ورود شما تأیید شد.",
-        reply_markup=MENU,
+        "به ربات خوش آمدی.",
+        reply_markup=MENU
     )
-    return True
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    message = update.message.text.strip()
+async def submit_withdrawal(user_id, amount, wallet):
+    async with db.acquire() as conn:
+        async with conn.transaction():
 
-    if not context.user_data.get("verified"):
+            user = await conn.fetchrow(
+                """
+                SELECT balance
+                FROM users
+                WHERE user_id = $1
+                FOR UPDATE
+                """,
+                user_id
+            )
+
+            if not user:
+                return False, "حساب پیدا نشد."
+
+            balance = Decimal(str(user["balance"]))
+
+            if balance < amount:
+                return False, "موجودی کافی نیست."
+
+            withdrawal_id = await conn.fetchval(
+                """
+                INSERT INTO withdrawals
+                (user_id, amount, wallet)
+                VALUES ($1, $2, $3)
+                RETURNING id
+                """,
+                user_id,
+                amount,
+                wallet
+            )
+
+            await conn.execute(
+                """
+                UPDATE users
+                SET balance = balance - $1
+                WHERE user_id = $2
+                """,
+                amount,
+                user_id
+            )
+
+    return True, f"درخواست آزمایشی شماره {withdrawal_id} ثبت شد."
+
+
+async def handle_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    user = update.effective_user
+    message = update.message.text
+
+    step = context.user_data.get("step")
+
+    # CAPTCHA
+    if step == "captcha":
         try:
             answer = int(message)
         except ValueError:
-            await update.message.reply_text("لطفاً پاسخ عددی کپچا را وارد کن.")
+            await update.message.reply_text("فقط عدد بفرست.")
             return
 
-        if answer != context.user_data.get("captcha"):
-            await update.message.reply_text("پاسخ درست نیست.")
-            await ask_captcha(update, context)
+        if answer != context.user_data["captcha"]:
+            await update.message.reply_text(
+                "جواب اشتباه است. دوباره /start بزن."
+            )
             return
 
-        await verify_user(update, context, user_id)
+        context.user_data["step"] = "membership"
+
+        is_member = await check_membership(user.id)
+
+        if not is_member:
+            await update.message.reply_text(
+                f"ابتدا عضو کانال شو:\n{CHANNEL}\n\n"
+                "بعد دوباره /start بزن."
+            )
+            return
+
+        async with db.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET verified = TRUE
+                WHERE user_id = $1
+                """,
+                user.id
+            )
+
+        context.user_data["step"] = None
+        await show_menu(update)
         return
 
-    if not await is_member(context, user_id):
-        context.user_data["verified"] = False
+    # MEMBERSHIP
+    if step == "membership":
+        is_member = await check_membership(user.id)
+
+        if not is_member:
+            await update.message.reply_text(
+                f"ابتدا عضو کانال شو: {CHANNEL}"
+            )
+            return
+
+        async with db.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET verified = TRUE
+                WHERE user_id = $1
+                """,
+                user.id
+            )
+
+        context.user_data["step"] = None
+        await show_menu(update)
+        return
+
+    # VERIFY USER
+    async with db.acquire() as conn:
+        verified = await conn.fetchval(
+            """
+            SELECT verified FROM users
+            WHERE user_id = $1
+            """,
+            user.id
+        )
+
+    if not verified:
         await update.message.reply_text(
-            f"برای ادامه باید عضو {CHANNEL} باشی. بعد از عضویت /start را بزن."
+            "برای ورود دوباره /start را بزن."
         )
         return
 
+    # BALANCE
     if message == "موجودی":
-        row = await db.fetchrow(
-            "SELECT balance, referral_count FROM users WHERE user_id=$1",
-            user_id,
-        )
-        await update.message.reply_text(
-            f"موجودی ثبت‌شده: {row['balance']} TON\n"
-            f"تعداد دعوت‌های تأییدشده: {row['referral_count']}",
-            reply_markup=MENU,
-        )
+        async with db.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT balance, referral_count
+                FROM users
+                WHERE user_id = $1
+                """,
+                user.id
+            )
 
-    elif message == "رفرالگیری":
+        await update.message.reply_text(
+            f"موجودی آزمایشی: {row['balance']}\n"
+            f"تعداد رفرال: {row['referral_count']}"
+        )
+        return
+
+    # REFERRAL
+    if message == "رفرالگیری":
         bot = await context.bot.get_me()
-        link = f"https://t.me/{bot.username}?start={user_id}"
-        row = await db.fetchrow(
-            "SELECT referral_count FROM users WHERE user_id=$1",
-            user_id,
-        )
-        await update.message.reply_text(
-            f"لینک دعوت اختصاصی شما:\n{link}\n\n"
-            f"دعوت‌های تأییدشده: {row['referral_count']}",
-            reply_markup=MENU,
-        )
 
-    elif message == "برداشت تون":
-        context.user_data["state"] = "amount"
-        await update.message.reply_text(
-            "مبلغ درخواست را به TON وارد کن (حداقل 0.2):"
-        )
+        link = f"https://t.me/{bot.username}?start={user.id}"
 
-    elif context.user_data.get("state") == "amount":
+        await update.message.reply_text(
+            "لینک دعوت شما:\n" + link
+        )
+        return
+
+    # WITHDRAWAL
+    if message == "برداشت تون":
+        context.user_data["step"] = "withdraw_amount"
+
+        await update.message.reply_text(
+            "مبلغ اعتبار آزمایشی را وارد کن.\n"
+            "حداقل مقدار 0.2 است."
+        )
+        return
+
+    # WITHDRAW AMOUNT
+    if step == "withdraw_amount":
         try:
             amount = Decimal(message)
-            if not amount.is_finite() or amount < Decimal("0.2"):
+            if not amount.is_finite():
                 raise InvalidOperation
-        except (InvalidOperation, ValueError):
-            await update.message.reply_text("مبلغ واردشده معتبر نیست.")
+        except InvalidOperation:
+            await update.message.reply_text(
+                "مبلغ معتبر وارد کن."
+            )
             return
 
-        context.user_data["amount"] = str(amount)
-        context.user_data["state"] = "wallet"
-        await update.message.reply_text("آدرس کیف پول TON را وارد کن:")
-
-    elif context.user_data.get("state") == "wallet":
-        wallet = message
-
-        if len(wallet) < 20 or len(wallet) > 128:
-            await update.message.reply_text("آدرس واردشده معتبر به نظر نمی‌رسد.")
+        if amount < Decimal("0.2"):
+            await update.message.reply_text(
+                "حداقل مقدار 0.2 است."
+            )
             return
 
-        amount = Decimal(context.user_data["amount"])
+        context.user_data["withdraw_amount"] = str(amount)
+        context.user_data["step"] = "withdraw_wallet"
 
-        request_id = await db.fetchval(
-            """
-            INSERT INTO withdrawals(user_id, amount, wallet)
-            VALUES($1, $2, $3)
-            RETURNING id
-            """,
-            user_id,
+        await update.message.reply_text(
+            "آدرس کیف پول را وارد کن."
+        )
+        return
+
+    # WITHDRAW WALLET
+    if step == "withdraw_wallet":
+        wallet = message.strip()
+
+        if len(wallet) < 10:
+            await update.message.reply_text(
+                "آدرس واردشده معتبر نیست."
+            )
+            return
+
+        amount = Decimal(
+            context.user_data["withdraw_amount"]
+        )
+
+        success, result = await submit_withdrawal(
+            user.id,
             amount,
-            wallet,
+            wallet
         )
 
-        await context.bot.send_message(
-            chat_id=ADMIN_CHANNEL,
-            text=(
-                f"درخواست برداشت جدید\n"
-                f"شماره درخواست: {request_id}\n"
-                f"شناسه کاربر: {user_id}\n"
-                f"مبلغ درخواستی: {amount} TON\n"
-                f"کیف پول: {wallet}\n"
-                f"وضعیت: در انتظار بررسی"
-            ),
-        )
+        context.user_data["step"] = None
 
-        context.user_data.pop("state", None)
-        context.user_data.pop("amount", None)
+        await update.message.reply_text(result)
 
-        await update.message.reply_text(
-            f"درخواست شماره {request_id} ثبت شد و برای بررسی مدیر ارسال شد.",
-            reply_markup=MENU,
-        )
+        if success:
+            try:
+                await context.bot.send_message(
+                    ADMIN_CHANNEL,
+                    f"درخواست آزمایشی برداشت\n"
+                    f"کاربر: {user.id}\n"
+                    f"مبلغ اعتبار: {amount}\n"
+                    f"شماره درخواست: {result}"
+                )
+            except Exception:
+                pass
 
-    else:
-        await update.message.reply_text(
-            "لطفاً از دکمه‌های منو استفاده کن.",
-            reply_markup=MENU,
-        )
+        return
+
+    await update.message.reply_text(
+        "از دکمه‌های منو استفاده کن.",
+        reply_markup=MENU
+    )
 
 
 async def main():
+    global app_bot
+
     await connect_db()
 
-    app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message)
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .build()
     )
 
-    await app.initialize()
-    await app.start()
-    await app.updater.start_polling()
+    app_bot = application.bot
+
+    application.add_handler(
+        CommandHandler("start", start)
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle_message
+        )
+    )
+
+    await application.initialize()
+    await application.start()
+    await application.updater.start_polling()
 
     print("Bot started")
+
+    import asyncio
     await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
+    import asyncio
     asyncio.run(main())
