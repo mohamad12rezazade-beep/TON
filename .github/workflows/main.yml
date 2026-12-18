@@ -46,7 +46,7 @@ jobs:
             REMAINING=$(( END_TIME - NOW ))
 
             if [ $REMAINING -le 0 ]; then
-              echo "زمان تمام شد. trigger اجرای بعدی..."
+              echo "زمان تمام شد. trigger بعدی..."
               curl -s -X POST \
                 -H "Authorization: token $GH_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
