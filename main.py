@@ -102,7 +102,6 @@ def init_db():
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
                 ALTER TABLE user_states ADD COLUMN IF NOT EXISTS pending_referrer BIGINT;
             """)
-            # اصلاح ستون reward در جدول referrals (اگه از قبل وجود داشته)
             cur.execute("""
                 DO $$
                 BEGIN
@@ -228,7 +227,6 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
                 logger.info(f"[REF] referred {referred_id} already in referrals")
                 return False, "already_in_referrals"
 
-            # ثبت با reward (اگه ستون بود)
             try:
                 cur.execute(
                     "INSERT INTO referrals (referrer_id, referred_id, reward) VALUES (%s, %s, %s)",
@@ -237,7 +235,6 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
             except Exception as e:
                 logger.info(f"[REF] reward column issue: {e}, retrying without reward")
                 conn.rollback()
-                # دوباره شروع کن
                 cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (referrer_id,))
                 cur.fetchone()
                 cur.execute("SELECT referred_by FROM users WHERE user_id = %s FOR UPDATE", (referred_id,))
@@ -346,8 +343,27 @@ async def send_join_prompt(target, context):
     await target.reply_text(text, reply_markup=join_keyboard())
 
 
+def is_dm_channel(update: Update) -> bool:
+    """چک می‌کنه که آیا پیام از چت دایرکت مسیج کانال هست یا نه"""
+    try:
+        if update.message and update.message.chat:
+            # chat.type برای چت خصوصی 'private' هست
+            # چت دایرکت مسیج کانال type='channel' یا is_direct_messages داره
+            chat_type = update.message.chat.type
+            if chat_type != "private":
+                return True
+        return False
+    except Exception:
+        return False
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
+        # اگه پیام از چت دایرکت مسیج کانال بود، نادیده بگیر
+        if update.message and update.message.chat and update.message.chat.type != "private":
+            logger.info(f"Ignoring non-private chat: type={update.message.chat.type}")
+            return
+
         user = update.effective_user
         ensure_user(user.id, user.username)
 
@@ -395,7 +411,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ask_captcha(update, context)
     except Exception as e:
         logger.error(f"cmd_start error: {traceback.format_exc()}")
-        await update.message.reply_text(f"❌ خطا: {str(e)[:200]}")
+        if update.message and update.message.chat and update.message.chat.type == "private":
+            try:
+                await update.message.reply_text(f"❌ خطا: {str(e)[:200]}")
+            except Exception:
+                pass
 
 
 async def handle_withdraw_step(update: Update, context: ContextTypes.DEFAULT_TYPE, state) -> bool:
@@ -498,8 +518,13 @@ async def handle_withdraw_step(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        # چک: اگه پیام متنی نبود، نادیده بگیر
+        # اگه پیام متنی نبود، نادیده بگیر
         if update.message is None or update.message.text is None:
+            return
+
+        # اگه پیام از چت دایرکت مسیج کانال بود، نادیده بگیر
+        if update.message.chat and update.message.chat.type != "private":
+            logger.info(f"Ignoring non-private chat message: type={update.message.chat.type}")
             return
 
         user = update.effective_user
@@ -531,6 +556,9 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 return
 
             set_verified(user.id)
+            ref_msg = try_finalize_referral(user.id)
+            if ref_msg:
+                await update.message.reply_text(ref_msg)
             await show_main_menu(update, context)
             return
 
@@ -538,6 +566,11 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
         if not member_ok:
             await send_join_prompt(update.message, context)
             return
+
+        # هر پیام: اگه pending_referrer داره، اعمال کن
+        ref_msg = try_finalize_referral(user.id)
+        if ref_msg:
+            await update.message.reply_text(ref_msg)
 
         if state["withdraw_step"]:
             await handle_withdraw_step(update, context, state)
@@ -578,7 +611,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
     except Exception as e:
         logger.error(f"handle_all_messages error: {traceback.format_exc()}")
         try:
-            if update.message is not None:
+            if update.message and update.message.chat and update.message.chat.type == "private":
                 await update.message.reply_text(f"❌ خطا: {str(e)[:200]}")
         except Exception:
             pass
