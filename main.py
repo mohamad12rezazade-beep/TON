@@ -86,7 +86,15 @@ def init_db():
                     withdraw_step TEXT,
                     withdraw_amount NUMERIC(18, 9)
                 );
+            """)
+            # اضافه کردن ستون‌های جامانده به جدول users (برای دیتابیس‌های قدیمی)
+            cur.execute("""
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS balance NUMERIC(18, 9) NOT NULL DEFAULT 0;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_count INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT;
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
             """)
         conn.commit()
     finally:
