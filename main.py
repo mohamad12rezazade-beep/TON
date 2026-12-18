@@ -1,6 +1,7 @@
 import os
 import random
 import logging
+import traceback
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 
@@ -15,7 +16,7 @@ from telegram.ext import (
 )
 
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
@@ -173,25 +174,11 @@ def set_verified(user_id: int):
 def is_member(bot, user_id: int) -> bool:
     try:
         member = bot.get_chat_member(CHANNEL_ID, user_id)
-        logger.info(f"Membership check: user={user_id} status={member.status}")
+        logger.info(f"Membership: user={user_id} status={member.status}")
         return member.status in ("member", "administrator", "creator")
     except Exception as e:
-        logger.error(f"Membership check error: {e}")
+        logger.error(f"Membership error: {e}")
         return True
-
-
-def make_captcha():
-    a = random.randint(1, 10)
-    b = random.randint(1, 10)
-    return a, b, a + b
-
-
-async def ask_captcha(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    a, b, answer = make_captcha()
-    set_state(update.effective_user.id, captcha_answer=answer, captcha_pending=True)
-    await update.message.reply_text(
-        f"🔐 برای ورود، پاسخ این جمع را وارد کنید:\n\n{a} + {b} = ?"
-    )
 
 
 def main_menu_keyboard():
@@ -207,61 +194,74 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def ask_captcha(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    a = random.randint(1, 10)
+    b = random.randint(1, 10)
+    set_state(update.effective_user.id, captcha_answer=a + b, captcha_pending=True)
+    await update.message.reply_text(
+        f"🔐 برای ورود، پاسخ این جمع را وارد کنید:\n\n{a} + {b} = ?"
+    )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    ensure_user(user.id, user.username)
+    try:
+        user = update.effective_user
+        ensure_user(user.id, user.username)
 
-    args = context.args
-    if args:
-        try:
-            referrer_id = int(args[0])
-        except ValueError:
-            referrer_id = None
-        if referrer_id and referrer_id != user.id:
-            conn = get_conn()
+        args = context.args
+        if args:
             try:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT 1 FROM referrals WHERE referred_id = %s", (user.id,))
-                    if cur.fetchone() is None:
-                        cur.execute("SELECT 1 FROM users WHERE user_id = %s", (referrer_id,))
-                        if cur.fetchone() is not None:
-                            cur.execute(
-                                "INSERT INTO referrals (referrer_id, referred_id) VALUES (%s, %s)",
-                                (referrer_id, user.id),
-                            )
-                            cur.execute(
-                                "UPDATE users SET balance = balance + %s, referral_count = referral_count + 1 WHERE user_id = %s",
-                                (REFERRAL_REWARD, referrer_id),
-                            )
-                            cur.execute(
-                                "INSERT INTO transactions (user_id, amount, tx_type, reference_id) VALUES (%s, %s, 'referral_reward', %s)",
-                                (referrer_id, REFERRAL_REWARD, user.id),
-                            )
-                            cur.execute(
-                                "UPDATE users SET referred_by = %s WHERE user_id = %s",
-                                (referrer_id, user.id),
-                            )
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                logger.error(f"Referral error: {e}")
-            finally:
-                put_conn(conn)
+                referrer_id = int(args[0])
+            except ValueError:
+                referrer_id = None
+            if referrer_id and referrer_id != user.id:
+                conn = get_conn()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1 FROM referrals WHERE referred_id = %s", (user.id,))
+                        if cur.fetchone() is None:
+                            cur.execute("SELECT 1 FROM users WHERE user_id = %s", (referrer_id,))
+                            if cur.fetchone() is not None:
+                                cur.execute(
+                                    "INSERT INTO referrals (referrer_id, referred_id) VALUES (%s, %s)",
+                                    (referrer_id, user.id),
+                                )
+                                cur.execute(
+                                    "UPDATE users SET balance = balance + %s, referral_count = referral_count + 1 WHERE user_id = %s",
+                                    (REFERRAL_REWARD, referrer_id),
+                                )
+                                cur.execute(
+                                    "INSERT INTO transactions (user_id, amount, tx_type, reference_id) VALUES (%s, %s, 'referral_reward', %s)",
+                                    (referrer_id, REFERRAL_REWARD, user.id),
+                                )
+                                cur.execute(
+                                    "UPDATE users SET referred_by = %s WHERE user_id = %s",
+                                    (referrer_id, user.id),
+                                )
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    logger.error(f"Referral error: {e}")
+                finally:
+                    put_conn(conn)
 
-    if not is_member(context.bot, user.id):
-        await update.message.reply_text(
-            f"⚠️ برای استفاده از ربات، ابتدا عضو کانال {CHANNEL_USERNAME} شوید.\n"
-            "سپس دوباره /start را بزنید."
-        )
-        return
+        if not is_member(context.bot, user.id):
+            await update.message.reply_text(
+                f"⚠️ برای استفاده از ربات، ابتدا عضو کانال {CHANNEL_USERNAME} شوید.\n"
+                "سپس دوباره /start را بزنید."
+            )
+            return
 
-    row = get_user(user.id)
-    if row and row[4]:
-        set_state(user.id, captcha_pending=False, captcha_answer=None)
-        await show_main_menu(update, context)
-        return
+        row = get_user(user.id)
+        if row and row[4]:
+            set_state(user.id, captcha_pending=False, captcha_answer=None)
+            await show_main_menu(update, context)
+            return
 
-    await ask_captcha(update, context)
+        await ask_captcha(update, context)
+    except Exception as e:
+        logger.error(f"cmd_start error: {traceback.format_exc()}")
+        await update.message.reply_text(f"❌ خطا: {str(e)[:200]}")
 
 
 async def handle_withdraw_step(update: Update, context: ContextTypes.DEFAULT_TYPE, state) -> bool:
@@ -324,8 +324,8 @@ async def handle_withdraw_step(update: Update, context: ContextTypes.DEFAULT_TYP
             conn.commit()
         except Exception as e:
             conn.rollback()
-            logger.error(f"Withdrawal DB error: {e}")
-            await update.message.reply_text("❌ خطا در ثبت درخواست.")
+            logger.error(f"Withdraw DB error: {traceback.format_exc()}")
+            await update.message.reply_text(f"❌ خطا در ثبت: {str(e)[:200]}")
             return True
         finally:
             put_conn(conn)
@@ -347,9 +347,9 @@ async def handle_withdraw_step(update: Update, context: ContextTypes.DEFAULT_TYP
                 chat_id=CHANNEL_ID, text=channel_msg, parse_mode="Markdown"
             )
         except Exception as e:
-            logger.error(f"Channel send failed: {e}")
+            logger.error(f"Channel send error: {e}")
             await update.message.reply_text(
-                f"⚠️ درخواست {wid} ثبت شد اما ارسال به کانال با خطا مواجه شد."
+                f"⚠️ درخواست {wid} ثبت شد اما ارسال به کانال با خطا مواجه شد: {str(e)[:100]}"
             )
             return True
 
@@ -363,63 +363,70 @@ async def handle_withdraw_step(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    text = update.message.text.strip()
-    logger.info(f"Message from {user.id}: {text!r}")
+    try:
+        user = update.effective_user
+        text = update.message.text.strip()
+        logger.info(f"Message from {user.id}: {text!r}")
 
-    state = get_state(user.id)
+        state = get_state(user.id)
 
-    if state["captcha_pending"]:
+        if state["captcha_pending"]:
+            try:
+                ans = int(text)
+            except ValueError:
+                await update.message.reply_text("❌ لطفاً یک عدد وارد کنید.")
+                return
+            if ans != state["captcha_answer"]:
+                await update.message.reply_text("❌ پاسخ اشتباه. دوباره تلاش کنید.")
+                await ask_captcha(update, context)
+                return
+            set_state(user.id, captcha_pending=False, captcha_answer=None)
+            set_verified(user.id)
+            await show_main_menu(update, context)
+            return
+
+        if state["withdraw_step"]:
+            await handle_withdraw_step(update, context, state)
+            return
+
+        norm = text.replace("\u200c", "").replace(" ", "").replace("ي", "ی").replace("ك", "ک")
+
+        if "موجودی" in norm:
+            row = get_user(user.id)
+            if not row:
+                await update.message.reply_text("کاربر یافت نشد. /start را بزنید.")
+                return
+            await update.message.reply_text(
+                f"💰 موجودی: {row[2]:.6f} TON\n👥 رفرال‌های معتبر: {row[3]}"
+            )
+            return
+
+        if "رفرال" in norm:
+            link = f"https://t.me/{context.bot.username}?start={user.id}"
+            row = get_user(user.id)
+            ref_count = row[3] if row else 0
+            await update.message.reply_text(
+                f"🔗 لینک دعوت اختصاصی شما:\n{link}\n\n"
+                f"👥 تعداد دعوت‌های معتبر: {ref_count}\n"
+                f"🎁 پاداش هر دعوت: {REFERRAL_REWARD} TON"
+            )
+            return
+
+        if "برداشت" in norm or "تون" in norm:
+            set_state(user.id, withdraw_step="amount", withdraw_amount=None)
+            await update.message.reply_text(
+                f"💸 حداقل برداشت: {MIN_WITHDRAW} TON\n\n"
+                "لطفاً مبلغ مورد نظر را به TON وارد کنید (مثلاً 0.25):"
+            )
+            return
+
+        await update.message.reply_text("لطفاً از دکمه‌های منو استفاده کنید یا /start را بزنید.")
+    except Exception as e:
+        logger.error(f"handle_all_messages error: {traceback.format_exc()}")
         try:
-            ans = int(text)
-        except ValueError:
-            await update.message.reply_text("❌ لطفاً یک عدد وارد کنید.")
-            return
-        if ans != state["captcha_answer"]:
-            await update.message.reply_text("❌ پاسخ اشتباه. دوباره تلاش کنید.")
-            await ask_captcha(update, context)
-            return
-        set_state(user.id, captcha_pending=False, captcha_answer=None)
-        set_verified(user.id)
-        await show_main_menu(update, context)
-        return
-
-    if state["withdraw_step"]:
-        await handle_withdraw_step(update, context, state)
-        return
-
-    norm = text.replace("\u200c", "").replace(" ", "").replace("ي", "ی").replace("ك", "ک")
-
-    if "موجودی" in norm:
-        row = get_user(user.id)
-        if not row:
-            await update.message.reply_text("کاربر یافت نشد. /start را بزنید.")
-            return
-        await update.message.reply_text(
-            f"💰 موجودی: {row[2]:.6f} TON\n👥 رفرال‌های معتبر: {row[3]}"
-        )
-        return
-
-    if "رفرال" in norm:
-        link = f"https://t.me/{context.bot.username}?start={user.id}"
-        row = get_user(user.id)
-        ref_count = row[3] if row else 0
-        await update.message.reply_text(
-            f"🔗 لینک دعوت اختصاصی شما:\n{link}\n\n"
-            f"👥 تعداد دعوت‌های معتبر: {ref_count}\n"
-            f"🎁 پاداش هر دعوت: {REFERRAL_REWARD} TON"
-        )
-        return
-
-    if "برداشت" in norm or "تون" in norm:
-        set_state(user.id, withdraw_step="amount", withdraw_amount=None)
-        await update.message.reply_text(
-            f"💸 حداقل برداشت: {MIN_WITHDRAW} TON\n\n"
-            "لطفاً مبلغ مورد نظر را به TON وارد کنید (مثلاً 0.25):"
-        )
-        return
-
-    await update.message.reply_text("لطفاً از دکمه‌های منو استفاده کنید یا /start را بزنید.")
+            await update.message.reply_text(f"❌ خطا: {str(e)[:200]}")
+        except Exception:
+            pass
 
 
 async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -516,6 +523,11 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🆔 {update.effective_user.id}")
 
 
+async def error_handler(update, context):
+    logger.error(f"Update error: {context.error}")
+    logger.error(traceback.format_exc())
+
+
 def main():
     init_db()
     logger.info(f"Bot starting... CHANNEL_ID={CHANNEL_ID}")
@@ -527,6 +539,7 @@ def main():
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages))
+    app.add_error_handler(error_handler)
 
     logger.info("Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
