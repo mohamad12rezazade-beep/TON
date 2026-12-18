@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: telegram-bot-runner
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   run-bot:
@@ -32,6 +32,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
@@ -55,7 +56,7 @@ jobs:
             fi
 
             if ! kill -0 $BOT_PID 2>/dev/null; then
-              echo "ربات خارج شد. خطا."
+              echo "ربات خارج شد."
               exit 1
             fi
 
