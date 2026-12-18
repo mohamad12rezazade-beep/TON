@@ -233,6 +233,12 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
 
 
 def is_member(bot, user_id: int) -> tuple[bool, str]:
+    """
+    چک عضویت کانال.
+    - اگه تلگرام صریحاً گفت member/admin/creator → True
+    - اگه تلگرام صریحاً گفت left/kicked → False (کاربر واقعاً عضو نیست)
+    - اگه تلگرام خطا داد (ربات ادمین نیست، کانال در دسترس نیست، ...) → True (اجازه عبور)
+    """
     try:
         member = bot.get_chat_member(CHANNEL_USERNAME, user_id)
         status = member.status
@@ -242,7 +248,8 @@ def is_member(bot, user_id: int) -> tuple[bool, str]:
         return False, f"not_member:{status}"
     except Exception as e:
         logger.error(f"Membership check FAILED: user={user_id} err={e}")
-        return False, f"error:{str(e)[:80]}"
+        # خطای دسترسی → اجازه عبور (کاربر گیر نمی‌کنه)
+        return True, f"error_bypass:{str(e)[:80]}"
 
 
 def main_menu_keyboard():
@@ -315,7 +322,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     set_state(user.id, pending_referrer=ref_id)
                     logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
 
+        # چک عضویت — اگه خطای دسترسی داد، اجازه عبور
         member_ok, member_info = is_member(context.bot, user.id)
+        logger.info(f"member check: ok={member_ok} info={member_info}")
         if not member_ok:
             await update.message.reply_text(join_prompt())
             return
@@ -454,6 +463,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
             set_state(user.id, captcha_pending=False, captcha_answer=None)
 
+            # چک عضویت بعد از کپچا
             member_ok, member_info = is_member(context.bot, user.id)
             if not member_ok:
                 await update.message.reply_text(join_prompt())
@@ -467,6 +477,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await show_main_menu(update, context)
             return
 
+        # چک عضویت برای بقیه پیام‌ها
         member_ok, member_info = is_member(context.bot, user.id)
         if not member_ok:
             await update.message.reply_text(join_prompt())
@@ -610,25 +621,6 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🆔 {update.effective_user.id}")
 
 
-async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    try:
-        row = get_user(user.id)
-        st = get_state(user.id)
-        member_ok, member_info = is_member(context.bot, user.id)
-        await update.message.reply_text(
-            f"🔧 Debug:\n"
-            f"user={user.id}\n"
-            f"row={row}\n"
-            f"state={st}\n"
-            f"CHANNEL_USERNAME={CHANNEL_USERNAME}\n"
-            f"member_ok={member_ok}\n"
-            f"member_info={member_info}"
-        )
-    except Exception as e:
-        await update.message.reply_text(f"debug err: {e}")
-
-
 async def error_handler(update, context):
     logger.error(f"Update error: {context.error}")
     logger.error(traceback.format_exc())
@@ -642,7 +634,6 @@ def main():
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
-    app.add_handler(CommandHandler("debug", cmd_debug))
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages))
