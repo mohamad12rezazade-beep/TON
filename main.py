@@ -22,7 +22,12 @@ logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
+
+# اگر CHANNEL_ID را در Secrets بگذاری (مثلاً -100xxxxxxxxxx) از آن استفاده می‌کند،
+# وگرنه با یوزرنیم @gbp_ton چک می‌کند.
 CHANNEL_USERNAME = "@gbp_ton"
+CHANNEL_ID = os.environ.get("CHANNEL_ID") or CHANNEL_USERNAME
+
 REFERRAL_REWARD = Decimal("0.015")
 MIN_WITHDRAW = Decimal("0.2")
 
@@ -88,7 +93,7 @@ def init_db():
         put_conn(conn)
 
 
-# ---------- State helpers (DB-backed so survives restart) ----------
+# ---------- State helpers ----------
 def get_state(user_id: int):
     conn = get_conn()
     try:
@@ -121,10 +126,8 @@ def set_state(user_id: int, **kwargs):
     try:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                INSERT INTO user_states (user_id) VALUES (%s)
-                ON CONFLICT (user_id) DO NOTHING
-                """,
+                "INSERT INTO user_states (user_id) VALUES (%s) "
+                "ON CONFLICT (user_id) DO NOTHING",
                 (user_id,),
             )
             fields = []
@@ -172,12 +175,21 @@ def get_user(user_id: int):
 
 
 def is_member(bot, user_id: int) -> bool:
+    """
+    بررسی عضویت در کانال.
+    اگر CHANNEL_ID ست شده باشد با آن چک می‌کند، وگرنه با @gbp_ton.
+    در صورت خطا (مثلاً ربات ادمین نیست)، لاگ ثبت می‌کند و True برمی‌گرداند تا کپچا نمایش داده شود.
+    بعد از تست می‌توانی خط return True را به return False تغییر دهی.
+    """
+    target = CHANNEL_ID
     try:
-        member = bot.get_chat_member(CHANNEL_USERNAME, user_id)
+        member = bot.get_chat_member(target, user_id)
+        logger.info(f"Membership check: user={user_id}, chat={target}, status={member.status}")
         return member.status in ("member", "administrator", "creator")
     except Exception as e:
-        logger.warning(f"Membership check failed for {user_id}: {e}")
-        return False
+        logger.error(f"❌ Membership check FAILED for user {user_id} on {target}: {e}")
+        # برای دیباگ: اجازه عبور تا کپچا نمایش داده شود
+        return True
 
 
 def make_captcha():
@@ -380,7 +392,7 @@ async def handle_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         try:
             await context.bot.send_message(
-                chat_id=CHANNEL_USERNAME, text=channel_msg, parse_mode="Markdown"
+                chat_id=CHANNEL_ID, text=channel_msg, parse_mode="Markdown"
             )
         except Exception as e:
             logger.error(f"Channel send failed: {e}")
@@ -503,7 +515,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     state = get_state(user.id)
 
-    # 1) Captcha
     if state["captcha_pending"]:
         try:
             ans = int(update.message.text.strip())
@@ -524,11 +535,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_main_menu(update, context)
         return
 
-    # 2) Withdraw flow
     if await handle_withdraw(update, context):
         return
 
-    # 3) Menu
     await handle_menu(update, context)
 
 
@@ -538,7 +547,7 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     init_db()
-    logger.info("Database initialized. Starting bot...")
+    logger.info(f"Database initialized. Starting bot... CHANNEL_ID={CHANNEL_ID}")
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
