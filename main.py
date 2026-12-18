@@ -177,7 +177,7 @@ def is_member(bot, user_id: int) -> bool:
         return member.status in ("member", "administrator", "creator")
     except Exception as e:
         logger.error(f"Membership check error: {e}")
-        return True  # برای دیباگ
+        return True
 
 
 def make_captcha():
@@ -211,7 +211,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     ensure_user(user.id, user.username)
 
-    # رفرال
     args = context.args
     if args:
         try:
@@ -257,7 +256,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     row = get_user(user.id)
-    if row and row[4]:  # is_verified
+    if row and row[4]:
         set_state(user.id, captcha_pending=False, captcha_answer=None)
         await show_main_menu(update, context)
         return
@@ -364,14 +363,12 @@ async def handle_withdraw_step(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """همه پیام‌های متنی از اینجا رد می‌شن"""
     user = update.effective_user
     text = update.message.text.strip()
     logger.info(f"Message from {user.id}: {text!r}")
 
     state = get_state(user.id)
 
-    # ۱) اگه منتظر کپچا هستیم
     if state["captcha_pending"]:
         try:
             ans = int(text)
@@ -387,12 +384,10 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
         await show_main_menu(update, context)
         return
 
-    # ۲) اگه در حال برداشت هستیم
     if state["withdraw_step"]:
         await handle_withdraw_step(update, context, state)
         return
 
-    # ۳) تشخیص دکمه‌ها با نرمال‌سازی (نیم‌فاصله، فاصله، ی/ي، ک/ك)
     norm = text.replace("\u200c", "").replace(" ", "").replace("ي", "ی").replace("ك", "ک")
 
     if "موجودی" in norm:
@@ -531,7 +526,6 @@ def main():
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
-    # تنها یک هندلر برای همه پیام‌های متنی (بدون Regex)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages))
 
     logger.info("Bot is running...")
