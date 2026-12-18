@@ -188,6 +188,12 @@ def set_verified(user_id: int):
 
 
 def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
+    """ثبت اتمیک رفرال. شرط‌ها:
+    1) referrer وجود داره
+    2) referrer == referred نیست
+    3) referred قبلاً تو referrals نیست
+    4) referred.referred_by قبلاً خالی بوده
+    """
     if not referrer_id:
         return False, "no_referrer"
     if referrer_id == referred_id:
@@ -196,21 +202,29 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
     conn = get_conn()
     try:
         with conn.cursor() as cur:
+            # ۱) referrer وجود داره؟
             cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (referrer_id,))
             if cur.fetchone() is None:
+                logger.warning(f"[REF] referrer {referrer_id} not in users")
                 return False, "referrer_not_found"
 
+            # ۲) referred قبلاً referred_by داره؟
             cur.execute("SELECT referred_by FROM users WHERE user_id = %s FOR UPDATE", (referred_id,))
             row = cur.fetchone()
             if row is None:
+                logger.warning(f"[REF] referred {referred_id} not in users")
                 return False, "referred_not_found"
             if row[0] is not None:
+                logger.info(f"[REF] referred {referred_id} already has referred_by={row[0]}")
                 return False, "already_has_referrer"
 
+            # ۳) referred تو referrals هست؟
             cur.execute("SELECT 1 FROM referrals WHERE referred_id = %s", (referred_id,))
             if cur.fetchone() is not None:
+                logger.info(f"[REF] referred {referred_id} already in referrals")
                 return False, "already_in_referrals"
 
+            # ۴) ثبت
             cur.execute(
                 "INSERT INTO referrals (referrer_id, referred_id) VALUES (%s, %s)",
                 (referrer_id, referred_id),
@@ -238,19 +252,6 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
         put_conn(conn)
 
 
-async def is_member_strict(bot, user_id: int) -> tuple[bool, str]:
-    try:
-        member = await bot.get_chat_member(CHANNEL_USERNAME, user_id)
-        status = member.status
-        logger.info(f"Membership STRICT: user={user_id} channel={CHANNEL_USERNAME} status={status}")
-        if status in ("member", "administrator", "creator"):
-            return True, f"ok:{status}"
-        return False, f"not_member:{status}"
-    except Exception as e:
-        logger.error(f"Membership check FAILED: user={user_id} err={e}")
-        return False, f"error:{str(e)[:80]}"
-
-
 def main_menu_keyboard():
     return ReplyKeyboardMarkup(
         [["موجودی", "رفرال‌گیری"], ["برداشت تون"]],
@@ -273,47 +274,6 @@ async def ask_captcha(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-def try_finalize_referral(user_id: int) -> str | None:
-    st = get_state(user_id)
-    pending = st.get("pending_referrer")
-    if not pending:
-        return None
-
-    ok, msg = apply_referral(pending, user_id)
-    logger.info(f"finalize_referral user={user_id} pending={pending} ok={ok} msg={msg}")
-
-    if ok:
-        set_state(user_id, pending_referrer=None)
-        return "🎉 شما با موفقیت به عنوان زیرمجموعه ثبت شدید!"
-    if msg in ("already_has_referrer", "already_in_referrals"):
-        set_state(user_id, pending_referrer=None)
-        return "ℹ️ شما قبلاً به عنوان زیرمجموعه ثبت شده‌اید."
-    if msg == "self_referral":
-        set_state(user_id, pending_referrer=None)
-        return "⚠️ نمی‌توانید خودتان را دعوت کنید."
-    if msg == "referrer_not_found":
-        return None
-    return None
-
-
-def join_keyboard() -> InlineKeyboardMarkup:
-    channel_url = f"https://t.me/{CHANNEL_USERNAME.lstrip('@')}"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 عضویت در کانال", url=channel_url)],
-        [InlineKeyboardButton("✅ عضو شدم، بررسی کن", callback_data="check_join")],
-        [InlineKeyboardButton("✅ من عضو هستم، تأیید دستی", callback_data="force_join")],
-    ])
-
-
-async def send_join_prompt(target, context):
-    text = (
-        f"⚠️ برای استفاده از ربات، ابتدا باید عضو کانال {CHANNEL_USERNAME} شوید.\n\n"
-        "👇 روی دکمه زیر بزنید تا وارد کانال شوید.\n"
-        "بعد از عضویت، روی «✅ عضو شدم، بررسی کن» بزنید."
-    )
-    await target.reply_text(text, reply_markup=join_keyboard())
-
-
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         user = update.effective_user
@@ -322,32 +282,40 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         args = context.args
         logger.info(f"/start user={user.id} args={args!r}")
 
+        # ۱) رفرال: اگه پارامتر start داشت، بلافاصله اعمال کن (بدون هیچ شرط اضافه)
+        ref_msg = None
         if args:
             try:
                 ref_id = int(args[0])
             except ValueError:
                 ref_id = None
             if ref_id and ref_id != user.id:
-                row = get_user(user.id)
-                if row and row[5] is None:
-                    set_state(user.id, pending_referrer=ref_id)
-                    logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
+                ok, msg = apply_referral(ref_id, user.id)
+                logger.info(f"/start referral: ref={ref_id} user={user.id} ok={ok} msg={msg}")
+                if ok:
+                    ref_msg = "🎉 شما با موفقیت به عنوان زیرمجموعه ثبت شدید!"
+                elif msg == "self_referral":
+                    ref_msg = "⚠️ نمی‌توانید خودتان را دعوت کنید."
+                elif msg == "already_has_referrer":
+                    ref_msg = "ℹ️ شما قبلاً به عنوان زیرمجموعه ثبت شده‌اید."
+                elif msg == "already_in_referrals":
+                    ref_msg = "ℹ️ شما قبلاً ثبت شده‌اید."
+                elif msg == "referrer_not_found":
+                    ref_msg = "⚠️ لینک دعوت نامعتبر است (دعوت‌کننده یافت نشد)."
+                # اگه خطا بود، ساکت بمون
 
-        member_ok, member_info = await is_member_strict(context.bot, user.id)
-        logger.info(f"/start member check: ok={member_ok} info={member_info}")
-        if not member_ok:
-            await send_join_prompt(update.message, context)
-            return
-
+        # ۲) کاربر قبلاً کپچا رو حل کرده؟
         row = get_user(user.id)
         if row and row[4]:
-            ref_msg = try_finalize_referral(user.id)
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             if ref_msg:
                 await update.message.reply_text(ref_msg)
             await show_main_menu(update, context)
             return
 
+        # ۳) کپچا
+        if ref_msg:
+            await update.message.reply_text(ref_msg)
         await ask_captcha(update, context)
     except Exception as e:
         logger.error(f"cmd_start error: {traceback.format_exc()}")
@@ -471,30 +439,10 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await ask_captcha(update, context)
                 return
 
-            member_ok, member_info = await is_member_strict(context.bot, user.id)
-            logger.info(f"After captcha member_strict: ok={member_ok} info={member_info}")
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             set_verified(user.id)
-
-            if not member_ok:
-                await send_join_prompt(update.message, context)
-                return
-
-            ref_msg = try_finalize_referral(user.id)
-            if ref_msg:
-                await update.message.reply_text(ref_msg)
-
             await show_main_menu(update, context)
             return
-
-        member_ok, _ = await is_member_strict(context.bot, user.id)
-        if not member_ok:
-            await send_join_prompt(update.message, context)
-            return
-
-        ref_msg = try_finalize_referral(user.id)
-        if ref_msg:
-            await update.message.reply_text(ref_msg)
 
         if state["withdraw_step"]:
             await handle_withdraw_step(update, context, state)
@@ -538,91 +486,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await update.message.reply_text(f"❌ خطا: {str(e)[:200]}")
         except Exception:
             pass
-
-
-async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    try:
-        await query.answer()
-    except Exception:
-        pass
-
-    user = query.from_user
-    member_ok, member_info = await is_member_strict(context.bot, user.id)
-    logger.info(f"Check join: user={user.id} ok={member_ok} info={member_info}")
-
-    if not member_ok:
-        try:
-            await query.edit_message_text(
-                f"❌ تلگرام می‌گه هنوز عضو کانال {CHANNEL_USERNAME} نیستید!\n\n"
-                "اگر عضو نیستید، اول عضو شوید و بعد دوباره بررسی کنید.\n"
-                "اگر مطمئنید عضو هستید، روی «✅ من عضو هستم، تأیید دستی» بزنید.",
-                reply_markup=join_keyboard(),
-            )
-        except Exception:
-            await query.message.reply_text(
-                f"❌ تلگرام می‌گه هنوز عضو نیستید!",
-                reply_markup=join_keyboard(),
-            )
-        return
-
-    try:
-        await query.edit_message_text("✅ عضویت تأیید شد!")
-    except Exception:
-        pass
-
-    ref_msg = try_finalize_referral(user.id)
-    if ref_msg:
-        await query.message.reply_text(ref_msg)
-
-    row = get_user(user.id)
-    if row and row[4]:
-        await query.message.reply_text(
-            "✅ ورود موفق!\n\nمنوی اصلی:", reply_markup=main_menu_keyboard()
-        )
-    else:
-        a = random.randint(1, 10)
-        b = random.randint(1, 10)
-        set_state(user.id, captcha_answer=a + b, captcha_pending=True)
-        await query.message.reply_text(
-            f"✅ عضویت تأیید شد!\n\n"
-            f"🔐 برای ورود، پاسخ این جمع را وارد کنید:\n\n{a} + {b} = ?"
-        )
-
-
-async def handle_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    try:
-        await query.answer()
-    except Exception:
-        pass
-
-    user = query.from_user
-    logger.info(f"Force join pressed by {user.id}")
-
-    try:
-        await query.edit_message_text("✅ عضویت شما به‌صورت دستی تأیید شد.")
-    except Exception:
-        pass
-
-    set_verified(user.id)
-
-    ref_msg = try_finalize_referral(user.id)
-    if ref_msg:
-        await query.message.reply_text(ref_msg)
-
-    row = get_user(user.id)
-    if row and row[4]:
-        await query.message.reply_text(
-            "✅ ورود موفق!\n\nمنوی اصلی:", reply_markup=main_menu_keyboard()
-        )
-    else:
-        a = random.randint(1, 10)
-        b = random.randint(1, 10)
-        set_state(user.id, captcha_answer=a + b, captcha_pending=True)
-        await query.message.reply_text(
-            f"🔐 برای ورود، پاسخ این جمع را وارد کنید:\n\n{a} + {b} = ?"
-        )
 
 
 async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -719,27 +582,6 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🆔 {update.effective_user.id}")
 
 
-async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    lines = [f"🔧 Diag for user {user.id}:", f"CHANNEL={CHANNEL_USERNAME}"]
-    try:
-        m = await context.bot.get_chat_member(CHANNEL_USERNAME, user.id)
-        lines.append(f"get_chat_member: status={m.status}")
-    except Exception as e:
-        lines.append(f"get_chat_member ERROR: {str(e)[:150]}")
-    try:
-        chat = await context.bot.get_chat(CHANNEL_USERNAME)
-        lines.append(f"get_chat: id={chat.id} type={chat.type} title={chat.title}")
-    except Exception as e:
-        lines.append(f"get_chat ERROR: {str(e)[:150]}")
-    try:
-        bot_m = await context.bot.get_chat_member(CHANNEL_USERNAME, context.bot.id)
-        lines.append(f"bot member: status={bot_m.status}")
-    except Exception as e:
-        lines.append(f"bot member ERROR: {str(e)[:150]}")
-    await update.message.reply_text("\n".join(lines))
-
-
 async def cmd_test_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not context.args:
@@ -752,20 +594,6 @@ async def cmd_test_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ok, msg = apply_referral(ref_id, user.id)
     await update.message.reply_text(f"نتیجه: ok={ok}, msg={msg}")
-
-
-async def cmd_reset_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM referrals WHERE referred_id = %s", (user.id,))
-            cur.execute("UPDATE users SET referred_by = NULL WHERE user_id = %s", (user.id,))
-            cur.execute("UPDATE user_states SET pending_referrer = NULL WHERE user_id = %s", (user.id,))
-        conn.commit()
-    finally:
-        put_conn(conn)
-    await update.message.reply_text("✅ رفرال‌های این کاربر پاک شد.")
 
 
 async def error_handler(update, context):
@@ -781,13 +609,9 @@ def main():
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
-    app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler("test_ref", cmd_test_ref))
-    app.add_handler(CommandHandler("reset_ref", cmd_reset_ref))
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
-    app.add_handler(CallbackQueryHandler(handle_check_join, pattern=r"^check_join$"))
-    app.add_handler(CallbackQueryHandler(handle_force_join, pattern=r"^force_join$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages))
     app.add_error_handler(error_handler)
 
