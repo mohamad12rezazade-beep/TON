@@ -193,21 +193,17 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (referrer_id,))
             if cur.fetchone() is None:
-                logger.warning(f"[REF] referrer {referrer_id} not found")
                 return False, "referrer_not_found"
 
             cur.execute("SELECT referred_by FROM users WHERE user_id = %s FOR UPDATE", (referred_id,))
             row = cur.fetchone()
             if row is None:
-                logger.warning(f"[REF] referred {referred_id} not found")
                 return False, "referred_not_found"
             if row[0] is not None:
-                logger.info(f"[REF] referred {referred_id} already has referred_by={row[0]}")
                 return False, "already_has_referrer"
 
             cur.execute("SELECT 1 FROM referrals WHERE referred_id = %s", (referred_id,))
             if cur.fetchone() is not None:
-                logger.info(f"[REF] referred {referred_id} already in referrals")
                 return False, "already_in_referrals"
 
             cur.execute(
@@ -238,6 +234,11 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
 
 
 def is_member(bot, user_id: int) -> tuple[bool, str]:
+    """
+    چک عضویت کانال.
+    اگه خطا بده (مثلاً ربات ادمین نیست یا CHANNEL_ID اشتباهه)، False برمی‌گردونه
+    تا کاربر مجبور به عضویت بشه و از ربات استفاده نکنه.
+    """
     try:
         member = bot.get_chat_member(CHANNEL_ID, user_id)
         logger.info(f"Membership: user={user_id} chat={CHANNEL_ID} status={member.status}")
@@ -245,7 +246,8 @@ def is_member(bot, user_id: int) -> tuple[bool, str]:
         return ok, f"status={member.status}"
     except Exception as e:
         logger.error(f"Membership check FAILED: chat={CHANNEL_ID} user={user_id} err={e}")
-        return True, f"error: {str(e)[:100]}"
+        # خطا → False (سخت‌گیرانه)
+        return False, f"error: {str(e)[:100]}"
 
 
 def main_menu_keyboard():
@@ -293,6 +295,14 @@ def try_finalize_referral(user_id: int) -> str | None:
     return None
 
 
+def join_prompt():
+    return (
+        f"⚠️ برای استفاده از ربات، ابتدا باید عضو کانال {CHANNEL_USERNAME} شوید.\n\n"
+        f"🔗 لینک کانال: https://t.me/{CHANNEL_USERNAME.lstrip('@')}\n\n"
+        "پس از عضویت، دوباره /start را بزنید."
+    )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         user = update.effective_user
@@ -309,17 +319,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ref_id = None
             if ref_id and ref_id != user.id:
                 row = get_user(user.id)
-                if row and row[5] is None:
+                if row and row[5] is None:  # referred_by IS NULL
                     set_state(user.id, pending_referrer=ref_id)
                     logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
 
-        # ۲) چک عضویت کانال
+        # ۲) چک عضویت کانال (اجباری)
         member_ok, member_info = is_member(context.bot, user.id)
         if not member_ok:
-            await update.message.reply_text(
-                f"⚠️ برای استفاده از ربات، ابتدا عضو کانال {CHANNEL_USERNAME} شوید.\n"
-                "سپس دوباره /start را بزنید."
-            )
+            await update.message.reply_text(join_prompt())
             return
 
         # ۳) کاربر قبلاً کپچا رو حل کرده؟
@@ -444,6 +451,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
         text = update.message.text.strip()
         logger.info(f"Message from {user.id}: {text!r}")
 
+        # ۰) اول چک عضویت کانال — اجباری برای همه پیام‌ها (به جز کپچا)
         state = get_state(user.id)
 
         # ۱) کپچا
@@ -459,16 +467,14 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 return
 
             set_state(user.id, captcha_pending=False, captcha_answer=None)
-            set_verified(user.id)
 
             # بعد از کپچا: چک عضویت کانال
             member_ok, member_info = is_member(context.bot, user.id)
             if not member_ok:
-                await update.message.reply_text(
-                    f"⚠️ برای استفاده از ربات، ابتدا عضو کانال {CHANNEL_USERNAME} شوید.\n"
-                    "سپس دوباره /start را بزنید."
-                )
+                await update.message.reply_text(join_prompt())
                 return
+
+            set_verified(user.id)
 
             # حالا که کپچا حل شد و عضو کانال هست، رفرال رو اعمال کن
             ref_msg = try_finalize_referral(user.id)
@@ -478,12 +484,18 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await show_main_menu(update, context)
             return
 
-        # ۲) جریان برداشت
+        # ۲) چک عضویت کانال برای بقیه پیام‌ها (اجباری)
+        member_ok, member_info = is_member(context.bot, user.id)
+        if not member_ok:
+            await update.message.reply_text(join_prompt())
+            return
+
+        # ۳) جریان برداشت
         if state["withdraw_step"]:
             await handle_withdraw_step(update, context, state)
             return
 
-        # ۳) دکمه‌ها
+        # ۴) دکمه‌ها
         norm = text.replace("\u200c", "").replace(" ", "").replace("ي", "ی").replace("ك", "ک")
 
         if "موجودی" in norm:
