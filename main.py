@@ -84,10 +84,11 @@ def init_db():
                     captcha_answer INTEGER,
                     captcha_pending BOOLEAN DEFAULT FALSE,
                     withdraw_step TEXT,
-                    withdraw_amount NUMERIC(18, 9)
+                    withdraw_amount NUMERIC(18, 9),
+                    pending_referrer BIGINT
                 );
             """)
-            # اضافه کردن ستون‌های جامانده به جدول users (برای دیتابیس‌های قدیمی)
+            # اضافه کردن ستون‌های جامانده (برای دیتابیس‌های قدیمی)
             cur.execute("""
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT;
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS balance NUMERIC(18, 9) NOT NULL DEFAULT 0;
@@ -95,6 +96,7 @@ def init_db():
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT;
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+                ALTER TABLE user_states ADD COLUMN IF NOT EXISTS pending_referrer BIGINT;
             """)
         conn.commit()
     finally:
@@ -106,16 +108,18 @@ def get_state(user_id: int):
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT captcha_answer, captcha_pending, withdraw_step, withdraw_amount "
+                "SELECT captcha_answer, captcha_pending, withdraw_step, withdraw_amount, pending_referrer "
                 "FROM user_states WHERE user_id = %s",
                 (user_id,),
             )
             row = cur.fetchone()
             if not row:
                 return {"captcha_answer": None, "captcha_pending": False,
-                        "withdraw_step": None, "withdraw_amount": None}
+                        "withdraw_step": None, "withdraw_amount": None,
+                        "pending_referrer": None}
             return {"captcha_answer": row[0], "captcha_pending": row[1],
-                    "withdraw_step": row[2], "withdraw_amount": row[3]}
+                    "withdraw_step": row[2], "withdraw_amount": row[3],
+                    "pending_referrer": row[4]}
     finally:
         put_conn(conn)
 
@@ -179,13 +183,63 @@ def set_verified(user_id: int):
         put_conn(conn)
 
 
+def apply_referral(referrer_id: int, referred_id: int) -> bool:
+    """ثبت رفرال فقط اگر معتبر باشه"""
+    if not referrer_id or referrer_id == referred_id:
+        return False
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            # آیا این کاربر قبلاً به عنوان رفرال ثبت شده؟
+            cur.execute("SELECT 1 FROM referrals WHERE referred_id = %s", (referred_id,))
+            if cur.fetchone() is not None:
+                return False
+            # آیا کاربر referred_id قبلاً referred_by دارد؟
+            cur.execute("SELECT referred_by FROM users WHERE user_id = %s", (referred_id,))
+            r = cur.fetchone()
+            if r and r[0] is not None:
+                return False
+            # آیا referrer وجود دارد؟
+            cur.execute("SELECT 1 FROM users WHERE user_id = %s", (referrer_id,))
+            if cur.fetchone() is None:
+                return False
+            # ثبت
+            cur.execute(
+                "INSERT INTO referrals (referrer_id, referred_id) VALUES (%s, %s)",
+                (referrer_id, referred_id),
+            )
+            cur.execute(
+                "UPDATE users SET balance = balance + %s, referral_count = referral_count + 1 WHERE user_id = %s",
+                (REFERRAL_REWARD, referrer_id),
+            )
+            cur.execute(
+                "INSERT INTO transactions (user_id, amount, tx_type, reference_id) VALUES (%s, %s, 'referral_reward', %s)",
+                (referrer_id, REFERRAL_REWARD, referred_id),
+            )
+            cur.execute(
+                "UPDATE users SET referred_by = %s WHERE user_id = %s",
+                (referrer_id, referred_id),
+            )
+        conn.commit()
+        return True
+    except Exception as e:
+        conn.rollback()
+        logger.error(f"apply_referral error: {e}")
+        return False
+    finally:
+        put_conn(conn)
+
+
 def is_member(bot, user_id: int) -> bool:
+    """چک عضویت؛ در صورت خطا، برای جلوگیری از گیر کردن کاربر، True برمی‌گرداند"""
     try:
         member = bot.get_chat_member(CHANNEL_ID, user_id)
         logger.info(f"Membership: user={user_id} status={member.status}")
         return member.status in ("member", "administrator", "creator")
     except Exception as e:
         logger.error(f"Membership error: {e}")
+        # در صورت خطا (مثلاً ربات ادمین نیست یا کانال اشتباهه) اجازه عبور می‌دهیم
+        # تا کاربر گیر نکند؛ اگه خواستی سخت‌گیرانه باشه این رو False کن
         return True
 
 
@@ -216,44 +270,26 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = update.effective_user
         ensure_user(user.id, user.username)
 
+        # ذخیره referrer در انتظار، نه ثبت فوری
         args = context.args
+        pending_referrer = None
         if args:
             try:
-                referrer_id = int(args[0])
+                pending_referrer = int(args[0])
             except ValueError:
-                referrer_id = None
-            if referrer_id and referrer_id != user.id:
-                conn = get_conn()
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute("SELECT 1 FROM referrals WHERE referred_id = %s", (user.id,))
-                        if cur.fetchone() is None:
-                            cur.execute("SELECT 1 FROM users WHERE user_id = %s", (referrer_id,))
-                            if cur.fetchone() is not None:
-                                cur.execute(
-                                    "INSERT INTO referrals (referrer_id, referred_id) VALUES (%s, %s)",
-                                    (referrer_id, user.id),
-                                )
-                                cur.execute(
-                                    "UPDATE users SET balance = balance + %s, referral_count = referral_count + 1 WHERE user_id = %s",
-                                    (REFERRAL_REWARD, referrer_id),
-                                )
-                                cur.execute(
-                                    "INSERT INTO transactions (user_id, amount, tx_type, reference_id) VALUES (%s, %s, 'referral_reward', %s)",
-                                    (referrer_id, REFERRAL_REWARD, user.id),
-                                )
-                                cur.execute(
-                                    "UPDATE users SET referred_by = %s WHERE user_id = %s",
-                                    (referrer_id, user.id),
-                                )
-                    conn.commit()
-                except Exception as e:
-                    conn.rollback()
-                    logger.error(f"Referral error: {e}")
-                finally:
-                    put_conn(conn)
+                pending_referrer = None
+            if pending_referrer == user.id:
+                pending_referrer = None
+        if pending_referrer:
+            set_state(user.id, pending_referrer=pending_referrer)
+        else:
+            # اگه قبلاً pending_referrer داشت، نگهش دار
+            st = get_state(user.id)
+            pending_referrer = st.get("pending_referrer")
 
-        if not is_member(context.bot, user.id):
+        # عضویت چک می‌شه ولی اگه خطا داد، کپچا رو نشون می‌ده
+        member_ok = is_member(context.bot, user.id)
+        if not member_ok:
             await update.message.reply_text(
                 f"⚠️ برای استفاده از ربات، ابتدا عضو کانال {CHANNEL_USERNAME} شوید.\n"
                 "سپس دوباره /start را بزنید."
@@ -262,6 +298,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         row = get_user(user.id)
         if row and row[4]:
+            # کاربر قبلاً کپچا رو حل کرده. اگه pending_referrer داره، الان ثبتش کن
+            if pending_referrer:
+                if apply_referral(pending_referrer, user.id):
+                    set_state(user.id, pending_referrer=None)
+                    logger.info(f"Referral applied late: {pending_referrer} -> {user.id}")
+                else:
+                    set_state(user.id, pending_referrer=None)
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             await show_main_menu(update, context)
             return
@@ -390,6 +433,14 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 return
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             set_verified(user.id)
+
+            # الان که کپچا حل شد، رفرال رو ثبت کن اگه pending هست
+            pending_referrer = state.get("pending_referrer")
+            if pending_referrer:
+                if apply_referral(pending_referrer, user.id):
+                    logger.info(f"Referral applied: {pending_referrer} -> {user.id}")
+                set_state(user.id, pending_referrer=None)
+
             await show_main_menu(update, context)
             return
 
