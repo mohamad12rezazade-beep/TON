@@ -23,8 +23,6 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# اگر CHANNEL_ID را در Secrets بگذاری (مثلاً -100xxxxxxxxxx) از آن استفاده می‌کند،
-# وگرنه با یوزرنیم @gbp_ton چک می‌کند.
 CHANNEL_USERNAME = "@gbp_ton"
 CHANNEL_ID = os.environ.get("CHANNEL_ID") or CHANNEL_USERNAME
 
@@ -53,6 +51,7 @@ def init_db():
                     balance NUMERIC(18, 9) NOT NULL DEFAULT 0,
                     referral_count INTEGER NOT NULL DEFAULT 0,
                     referred_by BIGINT,
+                    is_verified BOOLEAN NOT NULL DEFAULT FALSE,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
                 CREATE TABLE IF NOT EXISTS referrals (
@@ -88,12 +87,15 @@ def init_db():
                     withdraw_amount NUMERIC(18, 9)
                 );
             """)
+            # اگر جدول users قبلاً بدون ستون is_verified ساخته شده، اضافه‌اش کن
+            cur.execute("""
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
+            """)
         conn.commit()
     finally:
         put_conn(conn)
 
 
-# ---------- State helpers ----------
 def get_state(user_id: int):
     conn = get_conn()
     try:
@@ -166,7 +168,8 @@ def get_user(user_id: int):
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT user_id, username, balance, referral_count FROM users WHERE user_id = %s",
+                "SELECT user_id, username, balance, referral_count, is_verified "
+                "FROM users WHERE user_id = %s",
                 (user_id,),
             )
             return cur.fetchone()
@@ -174,13 +177,20 @@ def get_user(user_id: int):
         put_conn(conn)
 
 
+def set_verified(user_id: int):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET is_verified = TRUE WHERE user_id = %s",
+                (user_id,),
+            )
+        conn.commit()
+    finally:
+        put_conn(conn)
+
+
 def is_member(bot, user_id: int) -> bool:
-    """
-    بررسی عضویت در کانال.
-    اگر CHANNEL_ID ست شده باشد با آن چک می‌کند، وگرنه با @gbp_ton.
-    در صورت خطا (مثلاً ربات ادمین نیست)، لاگ ثبت می‌کند و True برمی‌گرداند تا کپچا نمایش داده شود.
-    بعد از تست می‌توانی خط return True را به return False تغییر دهی.
-    """
     target = CHANNEL_ID
     try:
         member = bot.get_chat_member(target, user_id)
@@ -188,7 +198,6 @@ def is_member(bot, user_id: int) -> bool:
         return member.status in ("member", "administrator", "creator")
     except Exception as e:
         logger.error(f"❌ Membership check FAILED for user {user_id} on {target}: {e}")
-        # برای دیباگ: اجازه عبور تا کپچا نمایش داده شود
         return True
 
 
@@ -222,6 +231,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     ensure_user(user.id, user.username)
 
+    # پردازش رفرال
     args = context.args
     if args:
         try:
@@ -266,24 +276,44 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # بررسی آیا کاربر قبلاً کپچا را حل کرده است
+    row = get_user(user.id)
+    if row and row[4]:  # is_verified == True
+        # کاربر قبلاً تأیید شده — مستقیم منو
+        set_state(user.id, captcha_pending=False, captcha_answer=None)
+        await show_main_menu(update, context)
+        return
+
+    # کاربر جدید یا تأیید نشده — کپچا
     await ask_captcha(update, context)
 
 
-async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
+async def btn_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-
-    if text == "موجودی":
+    state = get_state(user.id)
+    if state["captcha_pending"]:
+        await update.message.reply_text("ابتدا کپچا را حل کنید. /start")
+        return
+    try:
         row = get_user(user.id)
         if not row:
             await update.message.reply_text("کاربر یافت نشد. /start را بزنید.")
-            return True
+            return
         await update.message.reply_text(
             f"💰 موجودی: {row[2]:.6f} TON\n👥 رفرال‌های معتبر: {row[3]}"
         )
-        return True
+    except Exception as e:
+        logger.error(f"Balance error: {e}")
+        await update.message.reply_text("❌ خطا در دریافت موجودی.")
 
-    if text == "رفرال‌گیری":
+
+async def btn_referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    state = get_state(user.id)
+    if state["captcha_pending"]:
+        await update.message.reply_text("ابتدا کپچا را حل کنید. /start")
+        return
+    try:
         link = f"https://t.me/{context.bot.username}?start={user.id}"
         row = get_user(user.id)
         ref_count = row[3] if row else 0
@@ -292,17 +322,26 @@ async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👥 تعداد دعوت‌های معتبر: {ref_count}\n"
             f"🎁 پاداش هر دعوت: {REFERRAL_REWARD} TON"
         )
-        return True
+    except Exception as e:
+        logger.error(f"Referral error: {e}")
+        await update.message.reply_text("❌ خطا در دریافت لینک رفرال.")
 
-    if text == "برداشت تون":
+
+async def btn_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    state = get_state(user.id)
+    if state["captcha_pending"]:
+        await update.message.reply_text("ابتدا کپچا را حل کنید. /start")
+        return
+    try:
         set_state(user.id, withdraw_step="amount", withdraw_amount=None)
         await update.message.reply_text(
             f"💸 حداقل برداشت: {MIN_WITHDRAW} TON\n\n"
             "لطفاً مبلغ مورد نظر را به TON وارد کنید (مثلاً 0.25):"
         )
-        return True
-
-    return False
+    except Exception as e:
+        logger.error(f"Withdraw start error: {e}")
+        await update.message.reply_text("❌ خطا در شروع برداشت.")
 
 
 async def handle_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -454,8 +493,8 @@ async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         put_conn(conn)
 
     await update.message.reply_text(
-        f"✅ درخواست {wid} تأیید شد. وضعیت در دیتابیس: Approved.\n"
-        f"⚠️ توجه: انتقال واقعی TON باید دستی انجام شود."
+        f"✅ درخواست {wid} تأیید شد. وضعیت: Approved.\n"
+        "⚠️ انتقال واقعی TON باید دستی انجام شود."
     )
 
 
@@ -511,9 +550,14 @@ async def cmd_reject(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_free_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    state = get_state(user.id)
+    try:
+        state = get_state(user.id)
+    except Exception as e:
+        logger.error(f"get_state error: {e}")
+        await update.message.reply_text("❌ خطا در دیتابیس.")
+        return
 
     if state["captcha_pending"]:
         try:
@@ -525,7 +569,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ پاسخ اشتباه. دوباره تلاش کنید.")
             await ask_captcha(update, context)
             return
+        # کپچا درست — ذخیره تأیید
         set_state(user.id, captcha_pending=False, captcha_answer=None)
+        set_verified(user.id)
         if not is_member(context.bot, user.id):
             await update.message.reply_text(
                 f"⚠️ ابتدا عضو {CHANNEL_USERNAME} شوید، سپس /start را بزنید."
@@ -535,10 +581,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_main_menu(update, context)
         return
 
-    if await handle_withdraw(update, context):
+    if state["withdraw_step"]:
+        await handle_withdraw(update, context)
         return
 
-    await handle_menu(update, context)
+    await update.message.reply_text("لطفاً از دکمه‌های منو استفاده کنید یا /start را بزنید.")
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -550,11 +597,17 @@ def main():
     logger.info(f"Database initialized. Starting bot... CHANNEL_ID={CHANNEL_ID}")
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
+
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    app.add_handler(MessageHandler(filters.Regex(r"^موجودی$"), btn_balance))
+    app.add_handler(MessageHandler(filters.Regex(r"^رفرال‌گیری$"), btn_referral))
+    app.add_handler(MessageHandler(filters.Regex(r"^برداشت تون$"), btn_withdraw))
+
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_free_text))
 
     logger.info("Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
