@@ -239,7 +239,6 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
 
 
 async def is_member_strict(bot, user_id: int) -> tuple[bool, str]:
-    """چک عضویت با await (نسخه ۲۱ async است)"""
     try:
         member = await bot.get_chat_member(CHANNEL_USERNAME, user_id)
         status = member.status
@@ -292,6 +291,9 @@ def try_finalize_referral(user_id: int) -> str | None:
     if msg == "self_referral":
         set_state(user_id, pending_referrer=None)
         return "⚠️ نمی‌توانید خودتان را دعوت کنید."
+    if msg == "referrer_not_found":
+        # نگه دار، شاید referrer بعداً ثبت شد
+        return None
     return None
 
 
@@ -491,6 +493,11 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await send_join_prompt(update.message, context)
             return
 
+        # هر پیام: اگه pending_referrer داره، تلاش کن ثبت کن
+        ref_msg = try_finalize_referral(user.id)
+        if ref_msg:
+            await update.message.reply_text(ref_msg)
+
         if state["withdraw_step"]:
             await handle_withdraw_step(update, context, state)
             return
@@ -566,11 +573,12 @@ async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
+    ref_msg = try_finalize_referral(user.id)
+    if ref_msg:
+        await query.message.reply_text(ref_msg)
+
     row = get_user(user.id)
     if row and row[4]:
-        ref_msg = try_finalize_referral(user.id)
-        if ref_msg:
-            await query.message.reply_text(ref_msg)
         await query.message.reply_text(
             "✅ ورود موفق!\n\nمنوی اصلی:", reply_markup=main_menu_keyboard()
         )
@@ -601,11 +609,12 @@ async def handle_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     set_verified(user.id)
 
+    ref_msg = try_finalize_referral(user.id)
+    if ref_msg:
+        await query.message.reply_text(ref_msg)
+
     row = get_user(user.id)
     if row and row[4]:
-        ref_msg = try_finalize_referral(user.id)
-        if ref_msg:
-            await query.message.reply_text(ref_msg)
         await query.message.reply_text(
             "✅ ورود موفق!\n\nمنوی اصلی:", reply_markup=main_menu_keyboard()
         )
@@ -733,6 +742,36 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 
+async def cmd_test_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تست رفرال: /test_ref <referrer_id>"""
+    user = update.effective_user
+    if not context.args:
+        await update.message.reply_text("用法: /test_ref <referrer_id>")
+        return
+    try:
+        ref_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("ID نامعتبر.")
+        return
+    ok, msg = apply_referral(ref_id, user.id)
+    await update.message.reply_text(f"نتیجه: ok={ok}, msg={msg}")
+
+
+async def cmd_reset_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """پاک کردن referred_by و referrals برای کاربر فعلی"""
+    user = update.effective_user
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM referrals WHERE referred_id = %s", (user.id,))
+            cur.execute("UPDATE users SET referred_by = NULL WHERE user_id = %s", (user.id,))
+            cur.execute("UPDATE user_states SET pending_referrer = NULL WHERE user_id = %s", (user.id,))
+        conn.commit()
+    finally:
+        put_conn(conn)
+    await update.message.reply_text("✅ رفرال‌های این کاربر پاک شد.")
+
+
 async def error_handler(update, context):
     logger.error(f"Update error: {context.error}")
     logger.error(traceback.format_exc())
@@ -747,6 +786,8 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("diag", cmd_diag))
+    app.add_handler(CommandHandler("test_ref", cmd_test_ref))
+    app.add_handler(CommandHandler("reset_ref", cmd_reset_ref))
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
     app.add_handler(CallbackQueryHandler(handle_check_join, pattern=r"^check_join$"))
