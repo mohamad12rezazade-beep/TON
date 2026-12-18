@@ -30,7 +30,6 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# یوزرنیم درست کانال
 CHANNEL_USERNAME = "@gbnp_ton"
 REFERRAL_REWARD = Decimal("0.015")
 MIN_WITHDRAW = Decimal("0.2")
@@ -239,9 +238,10 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
         put_conn(conn)
 
 
-def is_member_strict(bot, user_id: int) -> tuple[bool, str]:
+async def is_member_strict(bot, user_id: int) -> tuple[bool, str]:
+    """چک عضویت با await (نسخه ۲۱ async است)"""
     try:
-        member = bot.get_chat_member(CHANNEL_USERNAME, user_id)
+        member = await bot.get_chat_member(CHANNEL_USERNAME, user_id)
         status = member.status
         logger.info(f"Membership STRICT: user={user_id} channel={CHANNEL_USERNAME} status={status}")
         if status in ("member", "administrator", "creator"):
@@ -300,27 +300,17 @@ def join_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 عضویت در کانال", url=channel_url)],
         [InlineKeyboardButton("✅ عضو شدم، بررسی کن", callback_data="check_join")],
+        [InlineKeyboardButton("✅ من عضو هستم، تأیید دستی", callback_data="force_join")],
     ])
 
 
-def manual_join_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ من عضو هستم، اجازه بده", callback_data="force_join")],
-        [InlineKeyboardButton("🔄 دوباره بررسی کن", callback_data="check_join")],
-    ])
-
-
-async def send_join_prompt(target, context, allow_manual=False):
+async def send_join_prompt(target, context):
     text = (
         f"⚠️ برای استفاده از ربات، ابتدا باید عضو کانال {CHANNEL_USERNAME} شوید.\n\n"
         "👇 روی دکمه زیر بزنید تا وارد کانال شوید.\n"
-        "بعد از عضویت، روی «✅ عضو شدم» بزنید."
+        "بعد از عضویت، روی «✅ عضو شدم، بررسی کن» بزنید."
     )
-    if allow_manual:
-        keyboard = manual_join_keyboard()
-    else:
-        keyboard = join_keyboard()
-    await target.reply_text(text, reply_markup=keyboard)
+    await target.reply_text(text, reply_markup=join_keyboard())
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -342,14 +332,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     set_state(user.id, pending_referrer=ref_id)
                     logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
 
-        # ۱) چک عضویت کانال (اجباری)
-        member_ok, member_info = is_member_strict(context.bot, user.id)
+        member_ok, member_info = await is_member_strict(context.bot, user.id)
         logger.info(f"/start member check: ok={member_ok} info={member_info}")
         if not member_ok:
-            await send_join_prompt(update.message, context, allow_manual=True)
+            await send_join_prompt(update.message, context)
             return
 
-        # ۲) کاربر قبلاً کپچا رو حل کرده؟
         row = get_user(user.id)
         if row and row[4]:
             ref_msg = try_finalize_referral(user.id)
@@ -359,7 +347,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_main_menu(update, context)
             return
 
-        # ۳) کاربر جدید — کپچا
         await ask_captcha(update, context)
     except Exception as e:
         logger.error(f"cmd_start error: {traceback.format_exc()}")
@@ -483,13 +470,13 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await ask_captcha(update, context)
                 return
 
-            member_ok, member_info = is_member_strict(context.bot, user.id)
+            member_ok, member_info = await is_member_strict(context.bot, user.id)
             logger.info(f"After captcha member_strict: ok={member_ok} info={member_info}")
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             set_verified(user.id)
 
             if not member_ok:
-                await send_join_prompt(update.message, context, allow_manual=True)
+                await send_join_prompt(update.message, context)
                 return
 
             ref_msg = try_finalize_referral(user.id)
@@ -499,9 +486,9 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await show_main_menu(update, context)
             return
 
-        member_ok, _ = is_member_strict(context.bot, user.id)
+        member_ok, _ = await is_member_strict(context.bot, user.id)
         if not member_ok:
-            await send_join_prompt(update.message, context, allow_manual=True)
+            await send_join_prompt(update.message, context)
             return
 
         if state["withdraw_step"]:
@@ -556,21 +543,21 @@ async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     user = query.from_user
-    member_ok, member_info = is_member_strict(context.bot, user.id)
+    member_ok, member_info = await is_member_strict(context.bot, user.id)
     logger.info(f"Check join: user={user.id} ok={member_ok} info={member_info}")
 
     if not member_ok:
         try:
             await query.edit_message_text(
                 f"❌ تلگرام می‌گه هنوز عضو کانال {CHANNEL_USERNAME} نیستید!\n\n"
-                "اگر مطمئنید عضو هستید، روی «✅ من عضو هستم» بزنید.\n"
-                "اگر عضو نیستید، اول عضو شوید و بعد «🔄 دوباره بررسی کن» را بزنید.",
-                reply_markup=manual_join_keyboard(),
+                "اگر عضو نیستید، اول عضو شوید و بعد دوباره بررسی کنید.\n"
+                "اگر مطمئنید عضو هستید، روی «✅ من عضو هستم، تأیید دستی» بزنید.",
+                reply_markup=join_keyboard(),
             )
         except Exception:
             await query.message.reply_text(
                 f"❌ تلگرام می‌گه هنوز عضو نیستید!",
-                reply_markup=manual_join_keyboard(),
+                reply_markup=join_keyboard(),
             )
         return
 
@@ -729,17 +716,17 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     lines = [f"🔧 Diag for user {user.id}:", f"CHANNEL={CHANNEL_USERNAME}"]
     try:
-        m = context.bot.get_chat_member(CHANNEL_USERNAME, user.id)
+        m = await context.bot.get_chat_member(CHANNEL_USERNAME, user.id)
         lines.append(f"get_chat_member: status={m.status}")
     except Exception as e:
         lines.append(f"get_chat_member ERROR: {str(e)[:150]}")
     try:
-        chat = context.bot.get_chat(CHANNEL_USERNAME)
+        chat = await context.bot.get_chat(CHANNEL_USERNAME)
         lines.append(f"get_chat: id={chat.id} type={chat.type} title={chat.title}")
     except Exception as e:
         lines.append(f"get_chat ERROR: {str(e)[:150]}")
     try:
-        bot_m = context.bot.get_chat_member(CHANNEL_USERNAME, context.bot.id)
+        bot_m = await context.bot.get_chat_member(CHANNEL_USERNAME, context.bot.id)
         lines.append(f"bot member: status={bot_m.status}")
     except Exception as e:
         lines.append(f"bot member ERROR: {str(e)[:150]}")
