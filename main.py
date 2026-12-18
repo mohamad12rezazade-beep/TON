@@ -30,7 +30,8 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-CHANNEL_USERNAME = "@gbp_ton"
+# یوزرنیم درست کانال
+CHANNEL_USERNAME = "@gbnp_ton"
 REFERRAL_REWARD = Decimal("0.015")
 MIN_WITHDRAW = Decimal("0.2")
 
@@ -303,9 +304,8 @@ def join_keyboard() -> InlineKeyboardMarkup:
 
 
 def manual_join_keyboard() -> InlineKeyboardMarkup:
-    """دکمه‌ای برای وقتی که کاربر می‌گه عضو هست ولی تلگرام نمی‌شناسه"""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ من واقعاً عضو هستم، اجازه بده", callback_data="force_join")],
+        [InlineKeyboardButton("✅ من عضو هستم، اجازه بده", callback_data="force_join")],
         [InlineKeyboardButton("🔄 دوباره بررسی کن", callback_data="check_join")],
     ])
 
@@ -342,14 +342,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     set_state(user.id, pending_referrer=ref_id)
                     logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
 
-        # ۱) کاربر قبلاً کپچا رو حل کرده؟
+        # ۱) چک عضویت کانال (اجباری)
+        member_ok, member_info = is_member_strict(context.bot, user.id)
+        logger.info(f"/start member check: ok={member_ok} info={member_info}")
+        if not member_ok:
+            await send_join_prompt(update.message, context, allow_manual=True)
+            return
+
+        # ۲) کاربر قبلاً کپچا رو حل کرده؟
         row = get_user(user.id)
         if row and row[4]:
-            member_ok, _ = is_member_strict(context.bot, user.id)
-            if not member_ok:
-                # اجازه دستی هم می‌دیم
-                await send_join_prompt(update.message, context, allow_manual=True)
-                return
             ref_msg = try_finalize_referral(user.id)
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             if ref_msg:
@@ -357,7 +359,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_main_menu(update, context)
             return
 
-        # ۲) کاربر جدید — اول کپچا
+        # ۳) کاربر جدید — کپچا
         await ask_captcha(update, context)
     except Exception as e:
         logger.error(f"cmd_start error: {traceback.format_exc()}")
@@ -470,7 +472,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         state = get_state(user.id)
 
-        # ۱) کپچا
         if state["captcha_pending"]:
             try:
                 ans = int(text)
@@ -498,7 +499,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await show_main_menu(update, context)
             return
 
-        # ۲) چک عضویت برای بقیه پیام‌ها
         member_ok, _ = is_member_strict(context.bot, user.id)
         if not member_ok:
             await send_join_prompt(update.message, context, allow_manual=True)
@@ -549,7 +549,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """کاربر روی «✅ عضو شدم، بررسی کن» زده"""
     query = update.callback_query
     try:
         await query.answer()
@@ -561,11 +560,10 @@ async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"Check join: user={user.id} ok={member_ok} info={member_info}")
 
     if not member_ok:
-        # تلگرام می‌گه عضو نیستی — دکمه «من واقعاً عضو هستم» رو نشون بده
         try:
             await query.edit_message_text(
                 f"❌ تلگرام می‌گه هنوز عضو کانال {CHANNEL_USERNAME} نیستید!\n\n"
-                "اگر مطمئنید عضو هستید، روی «✅ من واقعاً عضو هستم» بزنید.\n"
+                "اگر مطمئنید عضو هستید، روی «✅ من عضو هستم» بزنید.\n"
                 "اگر عضو نیستید، اول عضو شوید و بعد «🔄 دوباره بررسی کن» را بزنید.",
                 reply_markup=manual_join_keyboard(),
             )
@@ -576,7 +574,6 @@ async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    # عضو هست
     try:
         await query.edit_message_text("✅ عضویت تأیید شد!")
     except Exception:
@@ -591,7 +588,6 @@ async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "✅ ورود موفق!\n\nمنوی اصلی:", reply_markup=main_menu_keyboard()
         )
     else:
-        # کپچا
         a = random.randint(1, 10)
         b = random.randint(1, 10)
         set_state(user.id, captcha_answer=a + b, captcha_pending=True)
@@ -602,7 +598,6 @@ async def handle_check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """کاربر می‌گه «من واقعاً عضو هستم» — بدون چک تلگرام اجازه بده"""
     query = update.callback_query
     try:
         await query.answer()
@@ -610,7 +605,7 @@ async def handle_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     user = query.from_user
-    logger.info(f"Force join pressed by {user.id} — bypassing membership check")
+    logger.info(f"Force join pressed by {user.id}")
 
     try:
         await query.edit_message_text("✅ عضویت شما به‌صورت دستی تأیید شد.")
