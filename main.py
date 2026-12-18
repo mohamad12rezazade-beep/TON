@@ -292,7 +292,6 @@ def try_finalize_referral(user_id: int) -> str | None:
         set_state(user_id, pending_referrer=None)
         return "⚠️ نمی‌توانید خودتان را دعوت کنید."
     if msg == "referrer_not_found":
-        # نگه دار، شاید referrer بعداً ثبت شد
         return None
     return None
 
@@ -493,7 +492,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await send_join_prompt(update.message, context)
             return
 
-        # هر پیام: اگه pending_referrer داره، تلاش کن ثبت کن
         ref_msg = try_finalize_referral(user.id)
         if ref_msg:
             await update.message.reply_text(ref_msg)
@@ -743,7 +741,6 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_test_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """تست رفرال: /test_ref <referrer_id>"""
     user = update.effective_user
     if not context.args:
         await update.message.reply_text("用法: /test_ref <referrer_id>")
@@ -758,7 +755,6 @@ async def cmd_test_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_reset_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """پاک کردن referred_by و referrals برای کاربر فعلی"""
     user = update.effective_user
     conn = get_conn()
     try:
