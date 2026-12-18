@@ -4,9 +4,9 @@ CREATE TABLE IF NOT EXISTS users (
     balance NUMERIC(18, 9) NOT NULL DEFAULT 0,
     referral_count INTEGER NOT NULL DEFAULT 0,
     referred_by BIGINT,
+    is_verified BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
 CREATE TABLE IF NOT EXISTS referrals (
     id BIGSERIAL PRIMARY KEY,
     referrer_id BIGINT NOT NULL,
@@ -14,7 +14,6 @@ CREATE TABLE IF NOT EXISTS referrals (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT no_self_referral CHECK (referrer_id <> referred_id)
 );
-
 CREATE TABLE IF NOT EXISTS withdrawals (
     id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL,
@@ -25,7 +24,6 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT positive_amount CHECK (amount > 0)
 );
-
 CREATE TABLE IF NOT EXISTS transactions (
     id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL,
@@ -34,8 +32,6 @@ CREATE TABLE IF NOT EXISTS transactions (
     reference_id BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
--- جدول وضعیت موقت کاربر (برای بقا بعد از restart)
 CREATE TABLE IF NOT EXISTS user_states (
     user_id BIGINT PRIMARY KEY,
     captcha_answer INTEGER,
@@ -43,6 +39,3 @@ CREATE TABLE IF NOT EXISTS user_states (
     withdraw_step TEXT,
     withdraw_amount NUMERIC(18, 9)
 );
-
-CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status);
-CREATE INDEX IF NOT EXISTS idx_transactions_user ON transactions(user_id);
