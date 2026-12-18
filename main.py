@@ -233,12 +233,6 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
 
 
 def is_member(bot, user_id: int) -> tuple[bool, str]:
-    """
-    چک عضویت کانال.
-    - اگه تلگرام گفت عضو هست → True
-    - اگه تلگرام گفت عضو نیست (left/kicked) → False
-    - اگه خطا داد (مثلاً ربات ادمین کانال نیست) → True (اجازه عبور، تا کاربر گیر نکنه)
-    """
     try:
         member = bot.get_chat_member(CHANNEL_USERNAME, user_id)
         status = member.status
@@ -248,8 +242,7 @@ def is_member(bot, user_id: int) -> tuple[bool, str]:
         return False, f"not_member:{status}"
     except Exception as e:
         logger.error(f"Membership check FAILED: user={user_id} err={e}")
-        # خطای دسترسی → اجازه عبور (تا کاربر گیر نکنه)
-        return True, f"error:{str(e)[:80]}"
+        return False, f"error:{str(e)[:80]}"
 
 
 def main_menu_keyboard():
@@ -311,7 +304,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         args = context.args
         logger.info(f"/start user={user.id} args={args!r}")
 
-        # ذخیره pending_referrer از لینک
         if args:
             try:
                 ref_id = int(args[0])
@@ -323,13 +315,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     set_state(user.id, pending_referrer=ref_id)
                     logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
 
-        # چک عضویت کانال (اجباری)
         member_ok, member_info = is_member(context.bot, user.id)
         if not member_ok:
             await update.message.reply_text(join_prompt())
             return
 
-        # کاربر قبلاً کپچا رو حل کرده؟
         row = get_user(user.id)
         if row and row[4]:
             ref_msg = try_finalize_referral(user.id)
@@ -339,7 +329,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_main_menu(update, context)
             return
 
-        # کپچا
         await ask_captcha(update, context)
     except Exception as e:
         logger.error(f"cmd_start error: {traceback.format_exc()}")
@@ -452,7 +441,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         state = get_state(user.id)
 
-        # ۱) کپچا
         if state["captcha_pending"]:
             try:
                 ans = int(text)
@@ -466,7 +454,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
             set_state(user.id, captcha_pending=False, captcha_answer=None)
 
-            # بعد از کپچا: چک عضویت
             member_ok, member_info = is_member(context.bot, user.id)
             if not member_ok:
                 await update.message.reply_text(join_prompt())
@@ -480,18 +467,15 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await show_main_menu(update, context)
             return
 
-        # ۲) چک عضویت برای بقیه پیام‌ها
         member_ok, member_info = is_member(context.bot, user.id)
         if not member_ok:
             await update.message.reply_text(join_prompt())
             return
 
-        # ۳) جریان برداشت
         if state["withdraw_step"]:
             await handle_withdraw_step(update, context, state)
             return
 
-        # ۴) دکمه‌ها
         norm = text.replace("\u200c", "").replace(" ", "").replace("ي", "ی").replace("ك", "ک")
 
         if "موجودی" in norm:
