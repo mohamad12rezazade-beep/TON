@@ -233,12 +233,6 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
 
 
 def is_member(bot, user_id: int) -> tuple[bool, str]:
-    """
-    چک عضویت کانال.
-    - اگه تلگرام صریحاً گفت member/admin/creator → True
-    - اگه تلگرام صریحاً گفت left/kicked → False (کاربر واقعاً عضو نیست)
-    - اگه تلگرام خطا داد (ربات ادمین نیست، کانال در دسترس نیست، ...) → True (اجازه عبور)
-    """
     try:
         member = bot.get_chat_member(CHANNEL_USERNAME, user_id)
         status = member.status
@@ -248,7 +242,6 @@ def is_member(bot, user_id: int) -> tuple[bool, str]:
         return False, f"not_member:{status}"
     except Exception as e:
         logger.error(f"Membership check FAILED: user={user_id} err={e}")
-        # خطای دسترسی → اجازه عبور (کاربر گیر نمی‌کنه)
         return True, f"error_bypass:{str(e)[:80]}"
 
 
@@ -311,6 +304,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         args = context.args
         logger.info(f"/start user={user.id} args={args!r}")
 
+        # ذخیره pending_referrer از لینک
         if args:
             try:
                 ref_id = int(args[0])
@@ -322,15 +316,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     set_state(user.id, pending_referrer=ref_id)
                     logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
 
-        # چک عضویت — اگه خطای دسترسی داد، اجازه عبور
-        member_ok, member_info = is_member(context.bot, user.id)
-        logger.info(f"member check: ok={member_ok} info={member_info}")
-        if not member_ok:
-            await update.message.reply_text(join_prompt())
-            return
-
+        # ۱) کاربر قبلاً کپچا رو حل کرده؟
         row = get_user(user.id)
         if row and row[4]:
+            # بله — حالا چک عضویت
+            member_ok, member_info = is_member(context.bot, user.id)
+            if not member_ok:
+                await update.message.reply_text(join_prompt())
+                return
             ref_msg = try_finalize_referral(user.id)
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             if ref_msg:
@@ -338,6 +331,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_main_menu(update, context)
             return
 
+        # ۲) کاربر جدید — اول کپچا (نه چک عضویت!)
         await ask_captcha(update, context)
     except Exception as e:
         logger.error(f"cmd_start error: {traceback.format_exc()}")
@@ -450,6 +444,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         state = get_state(user.id)
 
+        # ۱) کپچا
         if state["captcha_pending"]:
             try:
                 ans = int(text)
@@ -461,14 +456,14 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await ask_captcha(update, context)
                 return
 
-            set_state(user.id, captcha_pending=False, captcha_answer=None)
-
-            # چک عضویت بعد از کپچا
+            # کپچا درست — حالا چک عضویت
             member_ok, member_info = is_member(context.bot, user.id)
+            logger.info(f"After captcha membership: ok={member_ok} info={member_info}")
             if not member_ok:
                 await update.message.reply_text(join_prompt())
                 return
 
+            set_state(user.id, captcha_pending=False, captcha_answer=None)
             set_verified(user.id)
             ref_msg = try_finalize_referral(user.id)
             if ref_msg:
@@ -477,7 +472,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await show_main_menu(update, context)
             return
 
-        # چک عضویت برای بقیه پیام‌ها
+        # ۲) چک عضویت برای بقیه پیام‌ها
         member_ok, member_info = is_member(context.bot, user.id)
         if not member_ok:
             await update.message.reply_text(join_prompt())
@@ -621,6 +616,32 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🆔 {update.effective_user.id}")
 
 
+async def cmd_leave_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """دستی: reset is_verified برای تست"""
+    user = update.effective_user
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET is_verified = FALSE WHERE user_id = %s", (user.id,))
+        conn.commit()
+    finally:
+        put_conn(conn)
+    await update.message.reply_text("✅ is_verified=FALSE شد. /start بزن.")
+
+
+async def cmd_force_verified(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """دستی: force is_verified=TRUE برای تست"""
+    user = update.effective_user
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET is_verified = TRUE WHERE user_id = %s", (user.id,))
+        conn.commit()
+    finally:
+        put_conn(conn)
+    await update.message.reply_text("✅ is_verified=TRUE شد.")
+
+
 async def error_handler(update, context):
     logger.error(f"Update error: {context.error}")
     logger.error(traceback.format_exc())
@@ -636,6 +657,8 @@ def main():
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
+    app.add_handler(CommandHandler("reset_verify", cmd_leave_test))
+    app.add_handler(CommandHandler("force_verify", cmd_force_verified))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages))
     app.add_error_handler(error_handler)
 
