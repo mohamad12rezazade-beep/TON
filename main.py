@@ -163,7 +163,7 @@ def get_user(user_id: int):
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT user_id, username, balance, referral_count, is_verified "
+                "SELECT user_id, username, balance, referral_count, is_verified, referred_by "
                 "FROM users WHERE user_id = %s",
                 (user_id,),
             )
@@ -183,33 +183,32 @@ def set_verified(user_id: int):
 
 
 def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
-    """ثبت رفرال. خروجی: (موفق؟, پیام)"""
     if not referrer_id:
-        return False, "no referrer"
+        return False, "no_referrer"
     if referrer_id == referred_id:
-        return False, "self referral"
+        return False, "self_referral"
 
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # referrer وجود داره؟
-            cur.execute("SELECT 1 FROM users WHERE user_id = %s", (referrer_id,))
+            cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (referrer_id,))
             if cur.fetchone() is None:
-                logger.warning(f"Referrer {referrer_id} not in users")
-                return False, "referrer not found"
+                logger.warning(f"[REF] referrer {referrer_id} not found")
+                return False, "referrer_not_found"
 
-            # این کاربر قبلاً رفرال شده؟
+            cur.execute("SELECT referred_by FROM users WHERE user_id = %s FOR UPDATE", (referred_id,))
+            row = cur.fetchone()
+            if row is None:
+                logger.warning(f"[REF] referred {referred_id} not found")
+                return False, "referred_not_found"
+            if row[0] is not None:
+                logger.info(f"[REF] referred {referred_id} already has referred_by={row[0]}")
+                return False, "already_has_referrer"
+
             cur.execute("SELECT 1 FROM referrals WHERE referred_id = %s", (referred_id,))
             if cur.fetchone() is not None:
-                logger.info(f"User {referred_id} already in referrals")
-                return False, "already referred"
-
-            # referred_by قبلاً پر شده؟
-            cur.execute("SELECT referred_by FROM users WHERE user_id = %s", (referred_id,))
-            r = cur.fetchone()
-            if r and r[0] is not None:
-                logger.info(f"User {referred_id} already has referred_by={r[0]}")
-                return False, "already has referred_by"
+                logger.info(f"[REF] referred {referred_id} already in referrals")
+                return False, "already_in_referrals"
 
             cur.execute(
                 "INSERT INTO referrals (referrer_id, referred_id) VALUES (%s, %s)",
@@ -228,17 +227,17 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
                 (referrer_id, referred_id),
             )
         conn.commit()
+        logger.info(f"[REF] SUCCESS: {referrer_id} -> {referred_id}")
         return True, "ok"
     except Exception as e:
         conn.rollback()
-        logger.error(f"apply_referral DB error: {e}")
-        return False, f"db error: {e}"
+        logger.error(f"[REF] DB error: {e}")
+        return False, f"db_error:{e}"
     finally:
         put_conn(conn)
 
 
 def is_member(bot, user_id: int) -> tuple[bool, str]:
-    """چک عضویت. خروجی: (عضو هست؟, توضیح)"""
     try:
         member = bot.get_chat_member(CHANNEL_ID, user_id)
         logger.info(f"Membership: user={user_id} chat={CHANNEL_ID} status={member.status}")
@@ -246,7 +245,6 @@ def is_member(bot, user_id: int) -> tuple[bool, str]:
         return ok, f"status={member.status}"
     except Exception as e:
         logger.error(f"Membership check FAILED: chat={CHANNEL_ID} user={user_id} err={e}")
-        # برای اینکه کاربر گیر نکنه، اجازه عبور می‌دیم
         return True, f"error: {str(e)[:100]}"
 
 
@@ -272,12 +270,50 @@ async def ask_captcha(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def try_finalize_referral(user_id: int) -> str | None:
+    st = get_state(user_id)
+    pending = st.get("pending_referrer")
+    if not pending:
+        return None
+
+    ok, msg = apply_referral(pending, user_id)
+    logger.info(f"finalize_referral user={user_id} pending={pending} ok={ok} msg={msg}")
+
+    if ok:
+        set_state(user_id, pending_referrer=None)
+        return "🎉 شما با موفقیت به عنوان زیرمجموعه ثبت شدید!"
+    if msg in ("already_has_referrer", "already_in_referrals"):
+        set_state(user_id, pending_referrer=None)
+        return "ℹ️ شما قبلاً به عنوان زیرمجموعه ثبت شده‌اید."
+    if msg == "self_referral":
+        set_state(user_id, pending_referrer=None)
+        return "⚠️ نمی‌توانید خودتان را دعوت کنید."
+    if msg == "referrer_not_found":
+        return None
+    return None
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         user = update.effective_user
         ensure_user(user.id, user.username)
 
-        # ۱) عضویت کانال
+        args = context.args
+        logger.info(f"/start user={user.id} args={args!r}")
+
+        # ۱) ذخیره pending_referrer از لینک (حتی اگه عضو کانال نیست)
+        if args:
+            try:
+                ref_id = int(args[0])
+            except ValueError:
+                ref_id = None
+            if ref_id and ref_id != user.id:
+                row = get_user(user.id)
+                if row and row[5] is None:
+                    set_state(user.id, pending_referrer=ref_id)
+                    logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
+
+        # ۲) چک عضویت کانال
         member_ok, member_info = is_member(context.bot, user.id)
         if not member_ok:
             await update.message.reply_text(
@@ -286,36 +322,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        # ۲) پردازش رفرال — بلافاصله، بدون انتظار برای کپچا
-        args = context.args
-        if args:
-            try:
-                ref_id = int(args[0])
-            except ValueError:
-                ref_id = None
-            if ref_id and ref_id != user.id:
-                ok, msg = apply_referral(ref_id, user.id)
-                logger.info(f"Referral at /start: ok={ok} msg={msg} referrer={ref_id} referred={user.id}")
-                if ok:
-                    # به کاربر جدید بگو که با موفقیت ثبت شد
-                    set_state(user.id, pending_referrer=None)
-                else:
-                    set_state(user.id, pending_referrer=ref_id)
-
         # ۳) کاربر قبلاً کپچا رو حل کرده؟
         row = get_user(user.id)
         if row and row[4]:
-            # اگه pending_referrer داره، دوباره تلاش کن
-            st = get_state(user.id)
-            if st["pending_referrer"]:
-                ok, msg = apply_referral(st["pending_referrer"], user.id)
-                logger.info(f"Late referral: ok={ok} msg={msg}")
-                set_state(user.id, pending_referrer=None)
+            # بله — pending_referrer اگه هست اعمال کن
+            ref_msg = try_finalize_referral(user.id)
             set_state(user.id, captcha_pending=False, captcha_answer=None)
+            if ref_msg:
+                await update.message.reply_text(ref_msg)
             await show_main_menu(update, context)
             return
 
-        # ۴) کپچا
+        # ۴) کاربر جدید — کپچا
         await ask_captcha(update, context)
     except Exception as e:
         logger.error(f"cmd_start error: {traceback.format_exc()}")
@@ -428,6 +446,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         state = get_state(user.id)
 
+        # ۱) کپچا
         if state["captcha_pending"]:
             try:
                 ans = int(text)
@@ -442,19 +461,29 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             set_verified(user.id)
 
-            # اگه pending_referrer مونده بود، الان اعمال کن
-            if state["pending_referrer"]:
-                ok, msg = apply_referral(state["pending_referrer"], user.id)
-                logger.info(f"Referral after captcha: ok={ok} msg={msg}")
-                set_state(user.id, pending_referrer=None)
+            # بعد از کپچا: چک عضویت کانال
+            member_ok, member_info = is_member(context.bot, user.id)
+            if not member_ok:
+                await update.message.reply_text(
+                    f"⚠️ برای استفاده از ربات، ابتدا عضو کانال {CHANNEL_USERNAME} شوید.\n"
+                    "سپس دوباره /start را بزنید."
+                )
+                return
+
+            # حالا که کپچا حل شد و عضو کانال هست، رفرال رو اعمال کن
+            ref_msg = try_finalize_referral(user.id)
+            if ref_msg:
+                await update.message.reply_text(ref_msg)
 
             await show_main_menu(update, context)
             return
 
+        # ۲) جریان برداشت
         if state["withdraw_step"]:
             await handle_withdraw_step(update, context, state)
             return
 
+        # ۳) دکمه‌ها
         norm = text.replace("\u200c", "").replace(" ", "").replace("ي", "ی").replace("ك", "ک")
 
         if "موجودی" in norm:
@@ -596,16 +625,25 @@ async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
         st = get_state(user.id)
         member_ok, member_info = is_member(context.bot, user.id)
         await update.message.reply_text(
-            f"🔧 Debug:\n"
-            f"user_id: {user.id}\n"
-            f"row: {row}\n"
-            f"state: {st}\n"
-            f"CHANNEL_ID: {CHANNEL_ID}\n"
-            f"member_ok: {member_ok}\n"
-            f"member_info: {member_info}"
+            f"🔧 Debug:\nuser={user.id}\nrow={row}\nstate={st}\n"
+            f"CHANNEL_ID={CHANNEL_ID}\nmember_ok={member_ok}\nmember_info={member_info}"
         )
     except Exception as e:
         await update.message.reply_text(f"debug err: {e}")
+
+
+async def cmd_apply_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not context.args:
+        await update.message.reply_text("用法: /apply_ref <referrer_id>")
+        return
+    try:
+        ref_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("ID نامعتبر.")
+        return
+    ok, msg = apply_referral(ref_id, user.id)
+    await update.message.reply_text(f"نتیجه: ok={ok}, msg={msg}")
 
 
 async def error_handler(update, context):
@@ -622,6 +660,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("debug", cmd_debug))
+    app.add_handler(CommandHandler("apply_ref", cmd_apply_ref))
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages))
