@@ -25,7 +25,6 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 CHANNEL_USERNAME = "@gbp_ton"
-CHANNEL_ID = os.environ.get("CHANNEL_ID") or CHANNEL_USERNAME
 REFERRAL_REWARD = Decimal("0.015")
 MIN_WITHDRAW = Decimal("0.2")
 
@@ -236,18 +235,21 @@ def apply_referral(referrer_id: int, referred_id: int) -> tuple[bool, str]:
 def is_member(bot, user_id: int) -> tuple[bool, str]:
     """
     چک عضویت کانال.
-    اگه خطا بده (مثلاً ربات ادمین نیست یا CHANNEL_ID اشتباهه)، False برمی‌گردونه
-    تا کاربر مجبور به عضویت بشه و از ربات استفاده نکنه.
+    - اگه تلگرام گفت عضو هست → True
+    - اگه تلگرام گفت عضو نیست (left/kicked) → False
+    - اگه خطا داد (مثلاً ربات ادمین کانال نیست) → True (اجازه عبور، تا کاربر گیر نکنه)
     """
     try:
-        member = bot.get_chat_member(CHANNEL_ID, user_id)
-        logger.info(f"Membership: user={user_id} chat={CHANNEL_ID} status={member.status}")
-        ok = member.status in ("member", "administrator", "creator")
-        return ok, f"status={member.status}"
+        member = bot.get_chat_member(CHANNEL_USERNAME, user_id)
+        status = member.status
+        logger.info(f"Membership: user={user_id} channel={CHANNEL_USERNAME} status={status}")
+        if status in ("member", "administrator", "creator"):
+            return True, f"ok:{status}"
+        return False, f"not_member:{status}"
     except Exception as e:
-        logger.error(f"Membership check FAILED: chat={CHANNEL_ID} user={user_id} err={e}")
-        # خطا → False (سخت‌گیرانه)
-        return False, f"error: {str(e)[:100]}"
+        logger.error(f"Membership check FAILED: user={user_id} err={e}")
+        # خطای دسترسی → اجازه عبور (تا کاربر گیر نکنه)
+        return True, f"error:{str(e)[:80]}"
 
 
 def main_menu_keyboard():
@@ -290,8 +292,6 @@ def try_finalize_referral(user_id: int) -> str | None:
     if msg == "self_referral":
         set_state(user_id, pending_referrer=None)
         return "⚠️ نمی‌توانید خودتان را دعوت کنید."
-    if msg == "referrer_not_found":
-        return None
     return None
 
 
@@ -311,7 +311,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         args = context.args
         logger.info(f"/start user={user.id} args={args!r}")
 
-        # ۱) ذخیره pending_referrer از لینک (حتی اگه عضو کانال نیست)
+        # ذخیره pending_referrer از لینک
         if args:
             try:
                 ref_id = int(args[0])
@@ -319,20 +319,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ref_id = None
             if ref_id and ref_id != user.id:
                 row = get_user(user.id)
-                if row and row[5] is None:  # referred_by IS NULL
+                if row and row[5] is None:
                     set_state(user.id, pending_referrer=ref_id)
                     logger.info(f"pending_referrer stored: {ref_id} -> {user.id}")
 
-        # ۲) چک عضویت کانال (اجباری)
+        # چک عضویت کانال (اجباری)
         member_ok, member_info = is_member(context.bot, user.id)
         if not member_ok:
             await update.message.reply_text(join_prompt())
             return
 
-        # ۳) کاربر قبلاً کپچا رو حل کرده؟
+        # کاربر قبلاً کپچا رو حل کرده؟
         row = get_user(user.id)
         if row and row[4]:
-            # بله — pending_referrer اگه هست اعمال کن
             ref_msg = try_finalize_referral(user.id)
             set_state(user.id, captcha_pending=False, captcha_answer=None)
             if ref_msg:
@@ -340,7 +339,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_main_menu(update, context)
             return
 
-        # ۴) کاربر جدید — کپچا
+        # کپچا
         await ask_captcha(update, context)
     except Exception as e:
         logger.error(f"cmd_start error: {traceback.format_exc()}")
@@ -427,7 +426,7 @@ async def handle_withdraw_step(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         try:
             await context.bot.send_message(
-                chat_id=CHANNEL_ID, text=channel_msg, parse_mode="Markdown"
+                chat_id=CHANNEL_USERNAME, text=channel_msg, parse_mode="Markdown"
             )
         except Exception as e:
             logger.error(f"Channel send error: {e}")
@@ -451,7 +450,6 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
         text = update.message.text.strip()
         logger.info(f"Message from {user.id}: {text!r}")
 
-        # ۰) اول چک عضویت کانال — اجباری برای همه پیام‌ها (به جز کپچا)
         state = get_state(user.id)
 
         # ۱) کپچا
@@ -468,15 +466,13 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
             set_state(user.id, captcha_pending=False, captcha_answer=None)
 
-            # بعد از کپچا: چک عضویت کانال
+            # بعد از کپچا: چک عضویت
             member_ok, member_info = is_member(context.bot, user.id)
             if not member_ok:
                 await update.message.reply_text(join_prompt())
                 return
 
             set_verified(user.id)
-
-            # حالا که کپچا حل شد و عضو کانال هست، رفرال رو اعمال کن
             ref_msg = try_finalize_referral(user.id)
             if ref_msg:
                 await update.message.reply_text(ref_msg)
@@ -484,7 +480,7 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
             await show_main_menu(update, context)
             return
 
-        # ۲) چک عضویت کانال برای بقیه پیام‌ها (اجباری)
+        # ۲) چک عضویت برای بقیه پیام‌ها
         member_ok, member_info = is_member(context.bot, user.id)
         if not member_ok:
             await update.message.reply_text(join_prompt())
@@ -637,25 +633,16 @@ async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
         st = get_state(user.id)
         member_ok, member_info = is_member(context.bot, user.id)
         await update.message.reply_text(
-            f"🔧 Debug:\nuser={user.id}\nrow={row}\nstate={st}\n"
-            f"CHANNEL_ID={CHANNEL_ID}\nmember_ok={member_ok}\nmember_info={member_info}"
+            f"🔧 Debug:\n"
+            f"user={user.id}\n"
+            f"row={row}\n"
+            f"state={st}\n"
+            f"CHANNEL_USERNAME={CHANNEL_USERNAME}\n"
+            f"member_ok={member_ok}\n"
+            f"member_info={member_info}"
         )
     except Exception as e:
         await update.message.reply_text(f"debug err: {e}")
-
-
-async def cmd_apply_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not context.args:
-        await update.message.reply_text("用法: /apply_ref <referrer_id>")
-        return
-    try:
-        ref_id = int(context.args[0])
-    except ValueError:
-        await update.message.reply_text("ID نامعتبر.")
-        return
-    ok, msg = apply_referral(ref_id, user.id)
-    await update.message.reply_text(f"نتیجه: ok={ok}, msg={msg}")
 
 
 async def error_handler(update, context):
@@ -665,14 +652,13 @@ async def error_handler(update, context):
 
 def main():
     init_db()
-    logger.info(f"Bot starting... CHANNEL_ID={CHANNEL_ID}")
+    logger.info(f"Bot starting... CHANNEL={CHANNEL_USERNAME}")
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("debug", cmd_debug))
-    app.add_handler(CommandHandler("apply_ref", cmd_apply_ref))
     app.add_handler(CommandHandler("approve", cmd_approve))
     app.add_handler(CommandHandler("reject", cmd_reject))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages))
